@@ -1,0 +1,244 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const DEFAULT_CONFIG_NAMES = [
+  'ui-probe.config.mjs',
+  'ui-probe.config.js',
+  'ui-probe.config.json',
+];
+
+export function findConfigFile(cwd) {
+  for (const name of DEFAULT_CONFIG_NAMES) {
+    const candidate = path.resolve(cwd, name);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export function parseViewport(vp) {
+  if (typeof vp === 'string') {
+    const m = vp.trim().match(/^(\d+)x(\d+)$/i);
+    if (!m) throw new Error(`Invalid viewport "${vp}"; expected WxH (e.g. 320x280)`);
+    return { width: Number(m[1]), height: Number(m[2]) };
+  }
+  if (vp && typeof vp === 'object' && Number.isFinite(vp.width) && Number.isFinite(vp.height)) {
+    return { width: Math.round(vp.width), height: Math.round(vp.height) };
+  }
+  throw new Error(`Invalid viewport specification: ${JSON.stringify(vp)}`);
+}
+
+function toArray(val) {
+  if (val == null) return [];
+  return Array.isArray(val) ? val : [val];
+}
+
+function resolvePreloadList(items, baseDir) {
+  return toArray(items)
+    .filter(Boolean)
+    .map((p) => {
+      const abs = path.isAbsolute(p) ? p : path.resolve(baseDir, p);
+      if (!fs.existsSync(abs)) {
+        throw new Error(`Preload script not found: ${abs}`);
+      }
+      return abs;
+    });
+}
+
+function normalizeStates(rawStates) {
+  if (!rawStates) return [{ name: 'default', data: {} }];
+  if (Array.isArray(rawStates)) {
+    return rawStates.map((s, idx) => {
+      if (typeof s === 'string') return { name: s, data: {} };
+      return { name: s.name || `state-${idx}`, data: s.data || {} };
+    });
+  }
+  if (typeof rawStates === 'object') {
+    return Object.entries(rawStates).map(([name, data]) => ({
+      name,
+      data: data && typeof data === 'object' ? data : {},
+    }));
+  }
+  throw new Error('Invalid states configuration');
+}
+
+function deriveNameFromPath(relPath) {
+  const clean = relPath.replace(/^[./]+/, '');
+  const parts = clean.split('/').filter(Boolean);
+  if (parts.length >= 2 && /^index\.html?$/i.test(parts[parts.length - 1])) {
+    return parts[parts.length - 2];
+  }
+  return path.basename(clean).replace(/\.html?$/i, '') || 'page';
+}
+
+function expandPositionalTargets(rawTargets, cwd) {
+  const results = [];
+  for (const raw of rawTargets) {
+    if (/^https?:\/\//i.test(raw)) {
+      const u = new URL(raw);
+      results.push({
+        name: u.pathname === '/' ? u.hostname : path.basename(u.pathname) || u.hostname,
+        url: raw,
+      });
+      continue;
+    }
+
+    const hasGlob = /[*?{[]/.test(raw);
+    if (hasGlob) {
+      const matched = fs.globSync(raw, { cwd }).sort();
+      if (!matched.length) {
+        throw new Error(`Target glob matched no files: ${raw}`);
+      }
+      for (const rel of matched) {
+        const stat = fs.statSync(path.resolve(cwd, rel));
+        if (stat.isFile()) {
+          results.push({ name: deriveNameFromPath(rel), path: rel });
+        }
+      }
+      continue;
+    }
+
+    const abs = path.resolve(cwd, raw);
+    if (!fs.existsSync(abs)) {
+      throw new Error(`Target file not found: ${raw}`);
+    }
+    const rel = path.relative(cwd, abs).split(path.sep).join('/');
+    results.push({ name: deriveNameFromPath(rel), path: rel });
+  }
+  return results;
+}
+
+export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
+  let rawConfig = {};
+  let baseDir = cwd;
+  let configPath = null;
+
+  if (opts.config) {
+    configPath = path.resolve(cwd, opts.config);
+    if (!fs.existsSync(configPath)) {
+      throw new Error(`Config file not found: ${configPath}`);
+    }
+  } else if (targets.length === 0) {
+    configPath = findConfigFile(cwd);
+  }
+
+  if (configPath) {
+    baseDir = path.dirname(configPath);
+    if (configPath.endsWith('.json')) {
+      rawConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    } else {
+      const mod = await import(`${pathToFileURL(configPath).href}?t=${Date.now()}`);
+      rawConfig = mod.default ?? mod;
+    }
+  }
+
+  const rootDir = path.resolve(baseDir, rawConfig.root || '.');
+  const defaultConcurrency = Math.max(1, Math.min(os.cpus().length || 4, 6));
+  const concurrency = opts.concurrency ?? rawConfig.concurrency ?? defaultConcurrency;
+
+  let layers = opts.layers ?? rawConfig.layers ?? [0, 1];
+  layers = [...new Set(layers.map(Number).filter((n) => [0, 1, 2].includes(n)))];
+  if (opts.mouse && !layers.includes(2)) {
+    layers.push(2);
+  }
+  layers.sort((a, b) => a - b);
+
+  const dwellMs = opts.dwellMs ?? rawConfig.dwellMs ?? 3500;
+  const clock = opts.clock ?? rawConfig.clock ?? 'virtual';
+  const maxElements = rawConfig.maxElements ?? 120;
+  const screenshots = opts.screenshots ?? rawConfig.screenshots ?? 'fail';
+  const screenshotDir = path.resolve(
+    opts.screenshotDir ? cwd : baseDir,
+    opts.screenshotDir ?? rawConfig.screenshotDir ?? '.ui-probe-shots'
+  );
+
+  const globalPreload = [
+    ...resolvePreloadList(rawConfig.preload, baseDir),
+    ...resolvePreloadList(opts.preload, cwd),
+  ];
+  const globalIgnore = [
+    ...toArray(rawConfig.ignore),
+    ...toArray(opts.ignore),
+  ];
+
+  const defaultViewports = (opts.viewports ?? rawConfig.viewports ?? ['1280x800']).map(parseViewport);
+  const defaultThemes = opts.themes ?? rawConfig.themes ?? ['light'];
+
+  let configuredTargets = [];
+  if (targets.length > 0) {
+    configuredTargets = expandPositionalTargets(targets, rootDir);
+  } else if (Array.isArray(rawConfig.targets) && rawConfig.targets.length > 0) {
+    configuredTargets = rawConfig.targets;
+  } else if (Array.isArray(rawConfig.entries) && rawConfig.entries.length > 0) {
+    configuredTargets = expandPositionalTargets(rawConfig.entries, rootDir);
+  } else if (rawConfig.url) {
+    configuredTargets = [{ name: 'app', url: rawConfig.url }];
+  } else {
+    throw new Error('No targets specified and no ui-probe.config.{mjs,js,json} found');
+  }
+
+  const jobs = [];
+  for (const t of configuredTargets) {
+    const targetName = t.name || (t.path ? deriveNameFromPath(t.path) : 'target');
+    const viewports = opts.viewports
+      ? opts.viewports.map(parseViewport)
+      : (t.viewports ? t.viewports.map(parseViewport) : defaultViewports);
+    const themes = opts.themes ? opts.themes : (t.themes || defaultThemes);
+    const states = normalizeStates(t.states);
+    const targetPreload = [
+      ...globalPreload,
+      ...resolvePreloadList(t.preload, baseDir),
+    ];
+    const targetIgnore = [...new Set([...globalIgnore, ...toArray(t.ignore)])];
+
+    for (const st of states) {
+      for (const viewport of viewports) {
+        for (const theme of themes) {
+          const vpLabel = `${viewport.width}x${viewport.height}`;
+          const id = `${targetName}:${st.name}@${vpLabel}/${theme}`;
+          jobs.push({
+            id,
+            target: targetName,
+            state: st.name,
+            stateData: st.data,
+            url: t.url || null,
+            path: t.path ? (t.path.startsWith('/') ? t.path : '/' + t.path.replace(/^[./]+/, '')) : null,
+            viewport,
+            theme,
+            preload: targetPreload,
+            ignore: targetIgnore,
+            layers: t.layers ? [...new Set([...t.layers, ...(opts.mouse ? [2] : [])])].sort((a, b) => a - b) : layers,
+            dwellMs: t.dwellMs ?? dwellMs,
+            clock: t.clock ?? clock,
+            maxElements: t.maxElements ?? maxElements,
+          });
+        }
+      }
+    }
+  }
+
+  const filterStr = opts.filter ? opts.filter.toLowerCase() : null;
+  const filteredJobs = filterStr
+    ? jobs.filter((j) =>
+        j.id.toLowerCase().includes(filterStr) ||
+        j.target.toLowerCase().includes(filterStr) ||
+        `${j.target}:${j.state}`.toLowerCase().includes(filterStr)
+      )
+    : jobs;
+
+  return {
+    configPath,
+    rootDir,
+    start: rawConfig.start || null,
+    concurrency,
+    screenshots,
+    screenshotDir,
+    chromium: opts.chromium || rawConfig.chromium || null,
+    json: Boolean(opts.json),
+    strict: Boolean(opts.strict),
+    jobs: filteredJobs,
+  };
+}

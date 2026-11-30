@@ -1,0 +1,139 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+export async function startStaticServer(rootDir) {
+  const root = path.resolve(rootDir);
+
+  const server = http.createServer((req, res) => {
+    try {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      let pathname = decodeURIComponent(reqUrl.pathname);
+      if (pathname.endsWith('/')) pathname += 'index.html';
+      const rel = pathname.replace(/^\/+/, '');
+      let filePath = path.resolve(root, rel);
+
+      if (filePath !== root && !filePath.startsWith(root + path.sep)) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+
+      if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
+        filePath = path.join(filePath, 'index.html');
+      }
+
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Cache-Control': 'no-store',
+      });
+      fs.createReadStream(filePath).pipe(res);
+    } catch (err) {
+      res.writeHead(500);
+      res.end(err.message);
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+
+  const addr = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function waitForHttpReady(url, timeoutMs, proc) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`Start command exited early with code ${proc.exitCode}`);
+    }
+    try {
+      const res = await fetch(url);
+      if (res.status < 500) return;
+    } catch {
+      // keep polling
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`Timed out waiting for server at ${url}`);
+}
+
+export async function startCommandServer(startCfg, cwd) {
+  const command = typeof startCfg === 'string' ? startCfg : startCfg.command;
+  const readyUrl = typeof startCfg === 'string' ? null : startCfg.url;
+  const timeoutMs = (typeof startCfg === 'object' && startCfg.timeoutMs) || 30000;
+
+  if (!command) throw new Error('start config missing command');
+
+  const child = spawn(command, {
+    cwd,
+    shell: true,
+    detached: process.platform !== 'win32',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let stderrBuf = '';
+  child.stderr.on('data', (chunk) => {
+    stderrBuf = (stderrBuf + chunk.toString()).slice(-4000);
+  });
+
+  const close = async () => {
+    if (child.exitCode !== null) return;
+    try {
+      if (process.platform !== 'win32') {
+        process.kill(-child.pid, 'SIGTERM');
+      } else {
+        child.kill('SIGTERM');
+      }
+    } catch {
+      // already exited
+    }
+  };
+
+  try {
+    if (readyUrl) {
+      await waitForHttpReady(readyUrl, timeoutMs, child);
+    } else {
+      await new Promise((r) => setTimeout(r, 1200));
+      if (child.exitCode !== null) {
+        throw new Error(`Start command exited with code ${child.exitCode}: ${stderrBuf}`);
+      }
+    }
+    return { baseUrl: readyUrl, close };
+  } catch (err) {
+    await close();
+    throw new Error(`${err.message}${stderrBuf ? `\n${stderrBuf}` : ''}`);
+  }
+}

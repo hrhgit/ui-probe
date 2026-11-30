@@ -1,0 +1,230 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { findConfigFile, loadRunPlan } from './config.mjs';
+import { resolveChromiumExecutable, runSuite } from './runner.mjs';
+import { formatHumanReport } from './report.mjs';
+
+const require = createRequire(import.meta.url);
+
+function printHelp() {
+  process.stdout.write(`ui-probe - Headless concurrent UI interaction probe
+
+Usage:
+  ui-probe doctor [--chromium <path>] [--json]
+  ui-probe run [targets...] [options]
+
+Options:
+  --config <path>          Config file (.mjs/.js/.json); auto-discovered if omitted
+  --filter <substr>        Filter jobs by id, target name, or target:state
+  --concurrency <n>        Concurrent BrowserContexts (default: min(cpus, 6))
+  --layers <csv>           Comma-separated layers: 0,1,2 (default: 0,1)
+  --mouse                  Enable Layer 2 real mouse verification
+  --dwell <ms>             Layer 0 observation duration in ms (default: 3500)
+  --clock <virtual|real>   Timer mode (default: virtual)
+  --viewports <csv>        Override viewports, e.g. 320x280,1280x800
+  --themes <csv>           Override themes, e.g. light,dark
+  --preload <path>         Preload script path (repeatable)
+  --ignore <csv>           Additional CSS selectors to ignore
+  --screenshots <mode>     fail | always | never (default: fail)
+  --screenshot-dir <dir>   Screenshot output directory (default: .ui-probe-shots)
+  --chromium <path>        Explicit Chromium executable path
+  --json                   Output JSON report on stdout
+  --strict                 Treat warnings as failures (exit code 1)
+  -h, --help               Show this help
+`);
+}
+
+function parseArgs(argv) {
+  const positionals = [];
+  const opts = {
+    preload: [],
+    ignore: [],
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') {
+      opts.help = true;
+      continue;
+    }
+    if (!arg.startsWith('--')) {
+      positionals.push(arg);
+      continue;
+    }
+
+    const eqIdx = arg.indexOf('=');
+    const key = eqIdx >= 0 ? arg.slice(2, eqIdx) : arg.slice(2);
+    const nextVal = () => {
+      if (eqIdx >= 0) return arg.slice(eqIdx + 1);
+      if (i + 1 >= argv.length) throw new Error(`Missing value for --${key}`);
+      return argv[++i];
+    };
+
+    switch (key) {
+      case 'mouse':
+        opts.mouse = true;
+        break;
+      case 'json':
+        opts.json = true;
+        break;
+      case 'strict':
+        opts.strict = true;
+        break;
+      case 'config':
+        opts.config = nextVal();
+        break;
+      case 'filter':
+        opts.filter = nextVal();
+        break;
+      case 'concurrency': {
+        const n = Number(nextVal());
+        if (!Number.isInteger(n) || n < 1) throw new Error('--concurrency must be a positive integer');
+        opts.concurrency = n;
+        break;
+      }
+      case 'layers':
+        opts.layers = nextVal()
+          .split(',')
+          .map((s) => Number(s.trim()))
+          .filter((n) => [0, 1, 2].includes(n));
+        if (!opts.layers.length) throw new Error('--layers must include at least one of 0, 1, 2');
+        break;
+      case 'dwell': {
+        const ms = Number(nextVal());
+        if (!Number.isFinite(ms) || ms < 100) throw new Error('--dwell must be >= 100ms');
+        opts.dwellMs = ms;
+        break;
+      }
+      case 'clock': {
+        const mode = nextVal();
+        if (mode !== 'virtual' && mode !== 'real') throw new Error('--clock must be virtual or real');
+        opts.clock = mode;
+        break;
+      }
+      case 'viewports':
+        opts.viewports = nextVal().split(',').map((s) => s.trim()).filter(Boolean);
+        break;
+      case 'themes':
+        opts.themes = nextVal().split(',').map((s) => s.trim()).filter(Boolean);
+        break;
+      case 'preload':
+        opts.preload.push(nextVal());
+        break;
+      case 'ignore':
+        opts.ignore.push(...nextVal().split(',').map((s) => s.trim()).filter(Boolean));
+        break;
+      case 'screenshots': {
+        const s = nextVal();
+        if (!['fail', 'always', 'never'].includes(s)) throw new Error('--screenshots must be fail, always, or never');
+        opts.screenshots = s;
+        break;
+      }
+      case 'screenshot-dir':
+        opts.screenshotDir = nextVal();
+        break;
+      case 'chromium':
+        opts.chromium = nextVal();
+        break;
+      default:
+        throw new Error(`Unknown option: --${key}`);
+    }
+  }
+
+  return { positionals, opts };
+}
+
+function getPlaywrightVersion() {
+  try {
+    const pkgPath = require.resolve('playwright-core/package.json');
+    return JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
+  } catch {
+    return null;
+  }
+}
+
+function runDoctor(opts) {
+  const cwd = process.cwd();
+  const chromium = resolveChromiumExecutable(opts.chromium);
+  const configFile = findConfigFile(cwd);
+  const info = {
+    ok: Boolean(chromium.resolvedPath && fs.existsSync(chromium.resolvedPath)),
+    node: process.version,
+    platform: `${process.platform}-${process.arch}`,
+    cpus: os.cpus().length,
+    playwrightVersion: getPlaywrightVersion(),
+    chromium: chromium.resolvedPath || null,
+    chromiumSource: chromium.source,
+    configFile: configFile || null,
+  };
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(info, null, 2) + '\n');
+  } else {
+    process.stdout.write([
+      `ui-probe doctor`,
+      `  node:       ${info.node} (${info.platform}, ${info.cpus} CPUs)`,
+      `  playwright: ${info.playwrightVersion || 'missing'}`,
+      `  chromium:   ${info.chromium || 'NOT FOUND'} (${info.chromiumSource})`,
+      `  config:     ${info.configFile || '(none in cwd)'}`,
+      `  status:     ${info.ok ? 'READY' : 'MISSING CHROMIUM'}`,
+    ].join('\n') + '\n');
+  }
+  return info.ok ? 0 : 1;
+}
+
+export async function runCli(argv) {
+  let parsed;
+  try {
+    parsed = parseArgs(argv);
+  } catch (err) {
+    process.stderr.write(`ui-probe error: ${err.message}\n`);
+    return 2;
+  }
+
+  const { positionals, opts } = parsed;
+  if (opts.help || positionals.length === 0) {
+    printHelp();
+    return 0;
+  }
+
+  const subcommand = positionals[0];
+  if (subcommand === 'doctor') {
+    return runDoctor(opts);
+  }
+
+  const targets = subcommand === 'run' ? positionals.slice(1) : positionals;
+
+  let plan;
+  try {
+    plan = await loadRunPlan({ cwd: process.cwd(), targets, opts });
+  } catch (err) {
+    process.stderr.write(`ui-probe config error: ${err.message}\n`);
+    return 2;
+  }
+
+  if (plan.jobs.length === 0) {
+    process.stderr.write('ui-probe config error: no jobs matched the given targets/filter\n');
+    return 2;
+  }
+
+  let report;
+  try {
+    report = await runSuite(plan);
+  } catch (err) {
+    process.stderr.write(`ui-probe runtime error: ${err.stack || err.message}\n`);
+    return 2;
+  }
+
+  if (plan.json) {
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+  } else {
+    process.stdout.write(formatHumanReport(report) + '\n');
+  }
+
+  if (plan.strict) {
+    return report.summary.errors === 0 && report.summary.warnings === 0 ? 0 : 1;
+  }
+  return report.ok ? 0 : 1;
+}

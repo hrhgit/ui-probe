@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flicker Live</title>
+<ul id="list"></ul>
+<script>
+  let tick = 0;
+  const items = [
+    { id: 's1', title: 'Live Task', action: 'Step 0' },
+    { id: 's2', title: 'Static Task', action: 'Done' },
+  ];
+  function render() {
+    const list = document.getElementById('list');
+    list.replaceChildren(...items.map((it) => {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.sid = it.id;
+      btn.textContent = `${it.title} - ${it.action}`;
+      li.appendChild(btn);
+      return li;
+    }));
+  }
+  render();
+  setInterval(() => {
+    tick += 1;
+    items[0].action = `Step ${tick}`;
+    render();
+  }, 1000);
+</script>

@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Hover Jitter</title>
+<style>
+  body { margin: 24px; display: flex; flex-direction: column; gap: 20px; align-items: flex-start; }
+  .escape-btn {
+    padding: 8px 16px;
+    border: 1px solid #ccc;
+    background: #fff;
+  }
+  .escape-btn:hover {
+    transform: translateY(-6px);
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .grow-btn {
+    padding: 4px 10px;
+    border: 1px solid #999;
+    background: #fafafa;
+  }
+  .grow-btn:hover {
+    border: 3px solid red;
+    padding: 10px;
+  }
+</style>
+<button id="escape-btn" class="escape-btn" type="button">Escape on hover</button>
+<div class="row">
+  <button id="grow-btn" class="grow-btn" type="button">Grow on hover</button>
+  <span class="sibling">Adjacent sibling</span>
+</div>

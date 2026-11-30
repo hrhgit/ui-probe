@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flicker Idle</title>
+<ul id="list"></ul>
+<script>
+  const items = [
+    { id: 't1', label: 'Task A' },
+    { id: 't2', label: 'Task B' },
+  ];
+  function render() {
+    const list = document.getElementById('list');
+    list.replaceChildren(...items.map((it) => {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.sid = it.id;
+      btn.textContent = it.label;
+      li.appendChild(btn);
+      return li;
+    }));
+  }
+  render();
+  setInterval(render, 500);
+</script>

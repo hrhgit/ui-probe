@@ -1,0 +1,24 @@
+{
+  "name": "ui-probe",
+  "version": "0.1.0",
+  "description": "Headless concurrent UI interaction invariant probe for DOM churn, hover jitter, and layout stability",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hrhgit/ui-probe.git"
+  },
+  "homepage": "https://github.com/hrhgit/ui-probe#readme",
+  "type": "module",
+  "bin": {
+    "ui-probe": "./bin/ui-probe.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/self-test.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.1"
+  }
+}
