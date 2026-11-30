@@ -4,6 +4,7 @@ async function getNodeIdsForExpressions(cdp, expressions) {
   const nodeIds = [];
   for (const expr of expressions) {
     let objectId = null;
+    let resolved = null;
     try {
       const evalRes = await cdp.send('Runtime.evaluate', {
         expression: expr,
@@ -12,7 +13,7 @@ async function getNodeIdsForExpressions(cdp, expressions) {
       objectId = evalRes?.result?.objectId || null;
       if (objectId) {
         const req = await cdp.send('DOM.requestNode', { objectId });
-        if (req?.nodeId) nodeIds.push(req.nodeId);
+        if (req?.nodeId) resolved = req.nodeId;
       }
     } catch {
       // ignore detached / unresolvable nodes
@@ -21,6 +22,7 @@ async function getNodeIdsForExpressions(cdp, expressions) {
         await cdp.send('Runtime.releaseObject', { objectId }).catch(() => {});
       }
     }
+    nodeIds.push(resolved);
   }
   return nodeIds;
 }
@@ -56,12 +58,13 @@ export async function runLayer1(page, cdp, job) {
     });
   }
 
-  // Disable transitions temporarily so pseudo-state changes settle immediately
+  // Disable transitions & CSS animations temporarily so steady-state geometry is measured
   await page.evaluate(() => {
     const s = document.createElement('style');
     s.id = '__ui_probe_no_transition';
-    s.textContent = '*, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; }';
+    s.textContent = '*, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; animation: none !important; }';
     (document.head || document.documentElement).appendChild(s);
+    if (document.body) void document.body.offsetHeight;
   });
 
   try {
@@ -118,12 +121,12 @@ export async function runLayer1(page, cdp, job) {
         const hitEl = pointerActive ? document.elementFromPoint(cx, cy) : null;
         const beforeHit = Boolean(hitEl && (target === hitEl || target.contains(hitEl) || hitEl.contains(target)));
 
-        // Sample up to 200 visible non-descendant elements before forcing pseudo-state
+        // Sample up to 200 visible non-descendant, non-ancestor elements before forcing pseudo-state
         const others = [];
         const all = document.body ? document.body.querySelectorAll('*') : [];
         for (const el of all) {
           if (others.length >= 200) break;
-          if (el === target || target.contains(el)) continue;
+          if (el === target || target.contains(el) || el.contains(target)) continue;
           if (!H.isVisibleElement(el, ignore)) continue;
           const ocs = getComputedStyle(el);
           const or = el.getBoundingClientRect();
@@ -139,17 +142,16 @@ export async function runLayer1(page, cdp, job) {
         }
         window.__uiProbeBeforeOthers = others;
 
-        // Collect ancestor expressions up to document.body
-        const chain = [];
+        // Collect ancestor elements up to document.body
+        const chainNodes = [];
         let cur = target;
         let depth = 0;
-        while (cur && cur !== document.documentElement && depth < 12) {
-          chain.push(depth === 0
-            ? `window.__uiProbeTargets[${index}]`
-            : `window.__uiProbeTargets[${index}]${'.parentElement'.repeat(depth)}`);
+        while (cur && cur !== document.documentElement && depth < 48) {
+          chainNodes.push(cur);
           cur = cur.parentElement;
           depth++;
         }
+        window.__uiProbeChain = chainNodes;
 
         const focusable = target.matches('a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])');
 
@@ -160,20 +162,22 @@ export async function runLayer1(page, cdp, job) {
           cx,
           cy,
           beforeHit,
-          chainExprs: chain,
+          chainLen: chainNodes.length,
           focusable,
         };
       }, { index: i, ignore: job.ignore });
 
-      if (prep.skip) continue;
+      if (prep.skip || !prep.chainLen) continue;
 
-      const chainNodeIds = await getNodeIdsForExpressions(cdp, prep.chainExprs);
-      if (!chainNodeIds.length) continue;
+      const chainExprs = Array.from({ length: prep.chainLen }, (_, idx) => `window.__uiProbeChain[${idx}]`);
+      const alignedNodeIds = await getNodeIdsForExpressions(cdp, chainExprs);
+      const targetNodeId = alignedNodeIds[0];
+      if (!targetNodeId) continue;
 
-      const targetNodeId = chainNodeIds[0];
+      const validChainIds = alignedNodeIds.filter(Boolean);
       const statesToTest = [
-        { label: ':hover', pseudo: ['hover'], nodeIds: chainNodeIds },
-        { label: ':hover:active', pseudo: ['hover', 'active'], nodeIds: chainNodeIds },
+        { label: ':hover', pseudo: ['hover'], nodeIds: validChainIds },
+        { label: ':hover:active', pseudo: ['hover', 'active'], nodeIds: validChainIds },
       ];
       if (prep.focusable) {
         statesToTest.push({ label: ':focus-visible', pseudo: ['focus-visible'], nodeIds: [targetNodeId] });
@@ -323,6 +327,7 @@ export async function runLayer1(page, cdp, job) {
       document.getElementById('__ui_probe_no_transition')?.remove();
       delete window.__uiProbeTargets;
       delete window.__uiProbeBeforeOthers;
+      delete window.__uiProbeChain;
     }).catch(() => {});
   }
 

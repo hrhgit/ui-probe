@@ -28,7 +28,14 @@ export async function startStaticServer(rootDir) {
   const server = http.createServer((req, res) => {
     try {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-      let pathname = decodeURIComponent(reqUrl.pathname);
+      let pathname;
+      try {
+        pathname = decodeURIComponent(reqUrl.pathname);
+      } catch {
+        res.writeHead(400);
+        res.end('Bad Request');
+        return;
+      }
       if (pathname.endsWith('/')) pathname += 'index.html';
       const rel = pathname.replace(/^\/+/, '');
       let filePath = path.resolve(root, rel);
@@ -54,7 +61,12 @@ export async function startStaticServer(rootDir) {
         'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
         'Cache-Control': 'no-store',
       });
-      fs.createReadStream(filePath).pipe(res);
+      const stream = fs.createReadStream(filePath);
+      stream.on('error', (err) => {
+        if (!res.headersSent) res.writeHead(500);
+        res.end(err.message);
+      });
+      stream.pipe(res);
     } catch (err) {
       res.writeHead(500);
       res.end(err.message);
@@ -104,22 +116,56 @@ export async function startCommandServer(startCfg, cwd) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
+  let stdoutBuf = '';
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf = (stdoutBuf + chunk.toString()).slice(-2000);
+  });
+
   let stderrBuf = '';
   child.stderr.on('data', (chunk) => {
     stderrBuf = (stderrBuf + chunk.toString()).slice(-4000);
   });
 
-  const close = async () => {
+  const killGroup = (signal) => {
     if (child.exitCode !== null) return;
     try {
       if (process.platform !== 'win32') {
-        process.kill(-child.pid, 'SIGTERM');
+        process.kill(-child.pid, signal);
       } else {
-        child.kill('SIGTERM');
+        child.kill(signal);
       }
     } catch {
       // already exited
     }
+  };
+
+  let closed = false;
+  const onSignal = () => {
+    killGroup('SIGTERM');
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    if (child.exitCode !== null) return;
+
+    await new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      child.once('exit', finish);
+      killGroup('SIGTERM');
+      const timer = setTimeout(() => {
+        killGroup('SIGKILL');
+        child.removeListener('exit', finish);
+        resolve();
+      }, 1500);
+    });
   };
 
   try {
@@ -128,12 +174,14 @@ export async function startCommandServer(startCfg, cwd) {
     } else {
       await new Promise((r) => setTimeout(r, 1200));
       if (child.exitCode !== null) {
-        throw new Error(`Start command exited with code ${child.exitCode}: ${stderrBuf}`);
+        const output = [stderrBuf, stdoutBuf].filter(Boolean).join('\n');
+        throw new Error(`Start command exited with code ${child.exitCode}${output ? `: ${output}` : ''}`);
       }
     }
     return { baseUrl: readyUrl, close };
   } catch (err) {
     await close();
-    throw new Error(`${err.message}${stderrBuf ? `\n${stderrBuf}` : ''}`);
+    const output = [stderrBuf, stdoutBuf].filter(Boolean).join('\n');
+    throw new Error(`${err.message}${output ? `\n${output}` : ''}`);
   }
 }

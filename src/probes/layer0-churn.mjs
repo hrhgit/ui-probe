@@ -20,15 +20,41 @@ export async function runLayer0(page, job) {
         .slice(0, 120);
     }
 
+    const animatedNodes = new WeakSet();
+
+    function isAnimatedComputed(node) {
+      const cs = getComputedStyle(node);
+      return Boolean(cs.animationName && cs.animationName !== 'none' && cs.animationPlayState !== 'paused');
+    }
+
+    function recordAnimatedSubtree(root) {
+      if (!root || root.nodeType !== 1 || !root.isConnected || H.isIgnored(root, ignoreSelectors)) return;
+      if (isAnimatedComputed(root)) animatedNodes.add(root);
+      for (const child of root.querySelectorAll('*')) {
+        if (H.isIgnored(child, ignoreSelectors)) continue;
+        if (isAnimatedComputed(child)) animatedNodes.add(child);
+      }
+    }
+
     function hasActiveAnimation(el) {
-      const check = (node) => {
-        const cs = getComputedStyle(node);
-        return cs.animationName && cs.animationName !== 'none' && cs.animationPlayState !== 'paused';
-      };
-      if (check(el)) return true;
+      if (el.isConnected) {
+        if (isAnimatedComputed(el)) {
+          animatedNodes.add(el);
+          return true;
+        }
+        for (const child of el.querySelectorAll('*')) {
+          if (H.isIgnored(child, ignoreSelectors)) continue;
+          if (isAnimatedComputed(child)) {
+            animatedNodes.add(child);
+            return true;
+          }
+        }
+        return false;
+      }
+      if (animatedNodes.has(el)) return true;
       for (const child of el.querySelectorAll('*')) {
         if (H.isIgnored(child, ignoreSelectors)) continue;
-        if (check(child)) return true;
+        if (animatedNodes.has(child)) return true;
       }
       return false;
     }
@@ -70,6 +96,7 @@ export async function runLayer0(page, job) {
       if (explicit) {
         return {
           key: `key:${explicit}`,
+          hasExplicitKey: true,
           tagCls,
           rawNorm,
           selector: H.describeSelector(el),
@@ -78,6 +105,7 @@ export async function runLayer0(page, job) {
       const label = el.getAttribute('aria-label') || el.getAttribute('title') || '';
       return {
         key: `struct:${tagCls}|${label.replace(/\d+/g, '#')}|${rawNorm}`,
+        hasExplicitKey: false,
         tagCls,
         rawNorm,
         selector: H.describeSelector(el),
@@ -123,11 +151,13 @@ export async function runLayer0(page, job) {
         if (!pool || !pool.length) continue;
 
         for (const node of rec.addedNodes) {
-          if (node.nodeType !== 1 || !isFlagWorthy(node)) continue;
+          if (node.nodeType !== 1) continue;
+          if (node.isConnected) recordAnimatedSubtree(node);
+          if (!isFlagWorthy(node)) continue;
           const sig = getSignature(node);
           let matchIdx = pool.findIndex((item) => item.key === sig.key);
-          if (matchIdx < 0) {
-            matchIdx = pool.findIndex((item) => item.tagCls === sig.tagCls);
+          if (matchIdx < 0 && !sig.hasExplicitKey) {
+            matchIdx = pool.findIndex((item) => !item.hasExplicitKey && item.tagCls === sig.tagCls);
           }
           if (matchIdx >= 0) {
             const matched = pool.splice(matchIdx, 1)[0];
@@ -149,6 +179,7 @@ export async function runLayer0(page, job) {
     });
 
     if (document.body) {
+      recordAnimatedSubtree(document.body);
       observer.observe(document.body, { childList: true, subtree: true });
     }
 

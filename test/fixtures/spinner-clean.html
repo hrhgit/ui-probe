@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Spinner Clean</title>
+<style>
+  body {
+    margin: 24px;
+    display: flex;
+    align-items: center;
+    gap: 20px;
+  }
+  .spinner {
+    width: 24px;
+    height: 24px;
+    background: #2563eb;
+    animation: spin 0.4s linear infinite;
+  }
+  @keyframes spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  .btn {
+    padding: 8px 14px;
+    border: 1px solid #ccc;
+    background: #fff;
+    cursor: pointer;
+  }
+  .btn:hover {
+    background: #f3f4f6;
+  }
+</style>
+<div class="spinner" aria-hidden="true"></div>
+<button class="btn" type="button">Action One</button>
+<button class="btn" type="button">Action Two</button>

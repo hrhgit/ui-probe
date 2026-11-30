@@ -2,6 +2,82 @@ import { ensureBrowserHelpers } from './helpers.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+async function advancePause(page, job, ms) {
+  if (job.clock === 'virtual') {
+    await page.clock.runFor(ms);
+    await sleep(35);
+  } else {
+    await sleep(ms);
+  }
+}
+
+async function resolveTargetTargetState(page, desc, ignore, slotName) {
+  return page.evaluate(({ d, ign, slot }) => {
+    const H = window.__uiProbeHelpers;
+    let el = null;
+
+    if (d.selector) {
+      try {
+        const list = document.querySelectorAll(d.selector);
+        if (d.nth >= 0 && list[d.nth] && H.isVisibleElement(list[d.nth], ign)) {
+          el = list[d.nth];
+        } else {
+          for (const candidate of list) {
+            if (H.isVisibleElement(candidate, ign)) {
+              el = candidate;
+              break;
+            }
+          }
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
+    if (!el && Number.isInteger(d.fallbackIdx)) {
+      const candidate = document.querySelectorAll(H.INTERACTIVE_SELECTOR)[d.fallbackIdx];
+      if (candidate && H.isVisibleElement(candidate, ign)) {
+        el = candidate;
+      }
+    }
+
+    if (!el || !el.isConnected) return { skip: true };
+
+    const r = el.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.max(0, r.left);
+    const top = Math.max(0, r.top);
+    const right = Math.min(vw, r.right);
+    const bottom = Math.min(vh, r.bottom);
+
+    if (right - left < 6 || bottom - top < 6) return { skip: true };
+
+    const cx = (left + right) / 2;
+    const cy = (top + bottom) / 2;
+
+    const edgePoints = [];
+    if (r.bottom <= vh - 1) edgePoints.push({ edge: 'bottom', x: cx, y: Math.max(top + 1, bottom - 2) });
+    if (r.top >= 1) edgePoints.push({ edge: 'top', x: cx, y: Math.min(bottom - 1, top + 2) });
+    if (r.left >= 1) edgePoints.push({ edge: 'left', x: Math.min(right - 1, left + 2), y: cy });
+    if (r.right <= vw - 1) edgePoints.push({ edge: 'right', x: Math.max(left + 1, right - 2), y: cy });
+
+    const offX = r.left >= 10 ? 0 : vw - 1;
+    const offY = r.top >= 10 ? 0 : vh - 1;
+
+    window[slot] = el;
+    return {
+      skip: false,
+      selector: H.describeSelector(el),
+      cx,
+      cy,
+      offX,
+      offY,
+      edgePoints,
+    };
+  }, { d: desc, ign: ignore, slot: slotName });
+}
+
 /**
  * Layer 2: Targeted real headless mouse verification on flagged & representative elements.
  */
@@ -12,7 +88,7 @@ export async function runLayer2(page, job, priorFindings = []) {
     ...new Set(priorFindings.flatMap((f) => [f.selector, f.container].filter(Boolean))),
   ];
 
-  const targets = await page.evaluate(({ ignore, preferred }) => {
+  const descriptors = await page.evaluate(({ ignore, preferred }) => {
     const H = window.__uiProbeHelpers;
     const all = [...document.querySelectorAll(H.INTERACTIVE_SELECTOR)];
     const chosen = [];
@@ -23,15 +99,19 @@ export async function runLayer2(page, job, priorFindings = []) {
       const r = el.getBoundingClientRect();
       if (r.width < 6 || r.height < 6) return false;
       chosenSet.add(el);
-      chosen.push({
-        el,
-        selector: H.describeSelector(el),
-        rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
-      });
+
+      const selector = H.describeSelector(el);
+      let nth = -1;
+      try {
+        nth = [...document.querySelectorAll(selector)].indexOf(el);
+      } catch {
+        nth = -1;
+      }
+      const fallbackIdx = all.indexOf(el);
+      chosen.push({ selector, nth, fallbackIdx });
       return true;
     };
 
-    // Prioritize elements from L0/L1 findings
     for (const sel of preferred) {
       try {
         for (const el of document.querySelectorAll(sel)) {
@@ -40,19 +120,17 @@ export async function runLayer2(page, job, priorFindings = []) {
           if (chosen.length >= 12) break;
         }
       } catch {
-        // selector might include compound descriptors; fallback below
+        // compound descriptor from L0/L1; ignore if not direct queryable selector
       }
       if (chosen.length >= 12) break;
     }
 
-    // Fill up to 10 representative visible controls
     for (const el of all) {
       if (chosen.length >= 10) break;
       tryAdd(el);
     }
 
-    window.__uiProbeMouseTargets = chosen.map((c) => c.el);
-    return chosen.map((c) => ({ selector: c.selector, rect: c.rect }));
+    return chosen;
   }, { ignore: job.ignore, preferred: preferredSelectors });
 
   const findings = [];
@@ -64,57 +142,77 @@ export async function runLayer2(page, job, priorFindings = []) {
     findings.push(f);
   };
 
-  for (let i = 0; i < targets.length; i++) {
-    const t = targets[i];
-    const cx = t.rect.left + t.rect.width / 2;
-    const cy = t.rect.top + t.rect.height / 2;
+  for (const desc of descriptors) {
+    // 1. Multi-edge hover oscillation check using freshly resolved live element
+    const edgeTarget = await resolveTargetTargetState(page, desc, job.ignore, '__uiProbeCurrentEl');
+    if (edgeTarget.skip) continue;
 
-    // 1. Edge hover oscillation check (2px inside bottom edge)
-    await page.evaluate((idx) => {
-      const el = window.__uiProbeMouseTargets?.[idx];
-      if (!el) return;
-      window.__uiProbeEdgeLog = { enter: 0, leave: 0 };
-      const onEnter = () => { window.__uiProbeEdgeLog.enter += 1; };
-      const onLeave = () => { window.__uiProbeEdgeLog.leave += 1; };
-      el.addEventListener('mouseenter', onEnter);
-      el.addEventListener('mouseleave', onLeave);
-      window.__uiProbeEdgeCleanup = () => {
-        el.removeEventListener('mouseenter', onEnter);
-        el.removeEventListener('mouseleave', onLeave);
-      };
-    }, i);
-
-    await page.mouse.move(cx, Math.max(t.rect.top + 1, t.rect.bottom - 2));
-    await sleep(180);
-
-    const edgeStats = await page.evaluate(() => {
-      window.__uiProbeEdgeCleanup?.();
-      return window.__uiProbeEdgeLog || { enter: 0, leave: 0 };
-    });
-
-    if (edgeStats.enter + edgeStats.leave > 3) {
-      pushFinding({
-        layer: 2,
-        rule: 'hover-edge-oscillation',
-        severity: 'error',
-        selector: t.selector,
-        message: `Real mouse at bottom edge of ${t.selector} triggered ${edgeStats.enter} enter / ${edgeStats.leave} leave events`,
-        evidence: edgeStats,
-        hint: 'Keep hover geometry covering the pointer coordinates so :hover does not snap out from under the cursor.',
+    for (const pt of edgeTarget.edgePoints) {
+      await page.mouse.move(edgeTarget.offX, edgeTarget.offY);
+      const boundOk = await page.evaluate(() => {
+        const el = window.__uiProbeCurrentEl;
+        if (!el || !el.isConnected) return false;
+        window.__uiProbeEdgeLog = { enter: 0, leave: 0 };
+        const onEnter = () => { window.__uiProbeEdgeLog.enter += 1; };
+        const onLeave = () => { window.__uiProbeEdgeLog.leave += 1; };
+        el.addEventListener('mouseenter', onEnter);
+        el.addEventListener('mouseleave', onLeave);
+        window.__uiProbeEdgeCleanup = () => {
+          el.removeEventListener('mouseenter', onEnter);
+          el.removeEventListener('mouseleave', onLeave);
+        };
+        return true;
       });
+      if (!boundOk) break;
+
+      const tangentX = pt.edge === 'left' || pt.edge === 'right' ? pt.x : pt.x + 0.5;
+      const tangentY = pt.edge === 'top' || pt.edge === 'bottom' ? pt.y : pt.y + 0.5;
+
+      await page.mouse.move(pt.x, pt.y);
+      await advancePause(page, job, 120);
+      // Tangent subpixel nudge triggers Chromium hit-test re-evaluation at the same edge distance
+      await page.mouse.move(tangentX, tangentY);
+      await advancePause(page, job, 120);
+      await page.mouse.move(pt.x, pt.y);
+      await advancePause(page, job, 100);
+
+      const edgeStats = await page.evaluate(() => {
+        window.__uiProbeEdgeCleanup?.();
+        const el = window.__uiProbeCurrentEl;
+        return {
+          connected: Boolean(el && el.isConnected),
+          ...(window.__uiProbeEdgeLog || { enter: 0, leave: 0 }),
+        };
+      });
+
+      if (edgeStats.connected && edgeStats.enter + edgeStats.leave >= 3) {
+        pushFinding({
+          layer: 2,
+          rule: 'hover-edge-oscillation',
+          severity: 'error',
+          selector: edgeTarget.selector,
+          message: `Real mouse at ${pt.edge} edge of ${edgeTarget.selector} triggered ${edgeStats.enter} enter / ${edgeStats.leave} leave events`,
+          evidence: { edge: pt.edge, enter: edgeStats.enter, leave: edgeStats.leave },
+          hint: 'Keep hover geometry covering the pointer coordinates so :hover does not snap out from under the cursor.',
+        });
+        break;
+      }
     }
 
-    // 2. Hover dwell check (center of element across polling/timer interval)
-    await page.mouse.move(cx, cy);
-    await page.evaluate((idx) => {
-      const el = window.__uiProbeMouseTargets?.[idx];
+    // 2. Hover dwell check on a freshly resolved live element
+    const dwellTarget = await resolveTargetTargetState(page, desc, job.ignore, '__uiProbeDwellEl');
+    if (dwellTarget.skip) continue;
+
+    await page.mouse.move(dwellTarget.cx, dwellTarget.cy);
+    const armed = await page.evaluate(() => {
+      const el = window.__uiProbeDwellEl;
+      if (!el || !el.isConnected) return false;
       window.__uiProbeDwell = {
-        startConnected: Boolean(el && el.isConnected),
+        startConnected: true,
         detached: false,
         hoverLost: false,
         samples: 0,
       };
-      if (!el) return;
       const timer = setInterval(() => {
         window.__uiProbeDwell.samples += 1;
         if (!el.isConnected) {
@@ -124,7 +222,10 @@ export async function runLayer2(page, job, priorFindings = []) {
         }
       }, 200);
       window.__uiProbeDwellStop = () => clearInterval(timer);
-    }, i);
+      return true;
+    });
+
+    if (!armed) continue;
 
     const dwellMs = Math.min(job.dwellMs, 2200);
     if (job.clock === 'virtual') {
@@ -144,73 +245,82 @@ export async function runLayer2(page, job, priorFindings = []) {
       return window.__uiProbeDwell;
     });
 
-    if (dwellRes && dwellRes.detached) {
+    if (dwellRes && dwellRes.startConnected && dwellRes.detached) {
       pushFinding({
         layer: 2,
         rule: 'hover-dwell-unstable',
         severity: 'error',
-        selector: t.selector,
-        message: `Real mouse hover on ${t.selector} lost its target node (detached from DOM) during dwell`,
+        selector: dwellTarget.selector,
+        message: `Real mouse hover on ${dwellTarget.selector} lost its target node (detached from DOM) during dwell`,
         evidence: dwellRes,
         hint: 'Update existing elements in place instead of replacing nodes while pointer is hovering.',
       });
-    } else if (dwellRes && dwellRes.hoverLost) {
+    } else if (dwellRes && dwellRes.startConnected && dwellRes.hoverLost) {
       pushFinding({
         layer: 2,
         rule: 'hover-dwell-unstable',
         severity: 'warning',
-        selector: t.selector,
-        message: `Element ${t.selector} unexpectedly lost :hover state during real mouse dwell`,
+        selector: dwellTarget.selector,
+        message: `Element ${dwellTarget.selector} unexpectedly lost :hover state during real mouse dwell`,
         evidence: dwellRes,
       });
     }
   }
 
-  // 3. Non-destructive slow-click check on the first element (mousedown across 1 refresh interval)
-  if (targets.length > 0) {
-    const first = targets[0];
-    const cx = first.rect.left + first.rect.width / 2;
-    const cy = first.rect.top + first.rect.height / 2;
-    await page.mouse.move(cx, cy);
-    await page.mouse.down();
-
-    if (job.clock === 'virtual') {
-      await page.clock.runFor(1100);
-      await sleep(35);
-    } else {
-      await sleep(1100);
+  // 3. Non-destructive slow-click check on a freshly resolved connected interactive element
+  let slowClickTarget = null;
+  for (const desc of descriptors) {
+    const resolved = await resolveTargetTargetState(page, desc, job.ignore, '__uiProbeSlowClickEl');
+    if (!resolved.skip) {
+      slowClickTarget = resolved;
+      break;
     }
+  }
 
-    const stillConnected = await page.evaluate(() => {
-      const el = window.__uiProbeMouseTargets?.[0];
-      return Boolean(el && el.isConnected);
-    });
+  if (slowClickTarget) {
+    await page.mouse.move(slowClickTarget.cx, slowClickTarget.cy);
+    const armedClick = await page.evaluate(() => Boolean(window.__uiProbeSlowClickEl?.isConnected));
+    if (armedClick) {
+      await page.mouse.down();
 
-    if (!stillConnected) {
-      // Move pointer off-page before mouseup to avoid triggering stray click on replacement node
-      await page.mouse.move(0, 0);
+      const holdMs = Math.min(Math.max(1100, job.dwellMs), 3200);
+      if (job.clock === 'virtual') {
+        let rem = holdMs;
+        while (rem > 0) {
+          const chunk = Math.min(500, rem);
+          await page.clock.runFor(chunk);
+          await sleep(35);
+          rem -= chunk;
+        }
+      } else {
+        await sleep(holdMs);
+      }
+
+      const stillConnected = await page.evaluate(() => Boolean(window.__uiProbeSlowClickEl?.isConnected));
+      await page.mouse.move(slowClickTarget.offX, slowClickTarget.offY);
       await page.mouse.up();
-      pushFinding({
-        layer: 2,
-        rule: 'slow-click-dropped',
-        severity: 'error',
-        selector: first.selector,
-        message: `Target ${first.selector} was detached between mousedown and mouseup (~1.1s), which drops clicks`,
-        hint: 'Keep clickable row/button nodes persistent across background data updates.',
-      });
-    } else {
-      // Move off element before mouseup so Layer 2 doesn't mutate page state unnecessarily
-      await page.mouse.move(0, 0);
-      await page.mouse.up();
+
+      if (!stillConnected) {
+        pushFinding({
+          layer: 2,
+          rule: 'slow-click-dropped',
+          severity: 'error',
+          selector: slowClickTarget.selector,
+          message: `Target ${slowClickTarget.selector} was detached between mousedown and mouseup (~${holdMs}ms), which drops clicks`,
+          hint: 'Keep clickable row/button nodes persistent across background data updates.',
+        });
+      }
     }
   }
 
   await page.evaluate(() => {
-    delete window.__uiProbeMouseTargets;
+    delete window.__uiProbeCurrentEl;
     delete window.__uiProbeEdgeLog;
     delete window.__uiProbeEdgeCleanup;
+    delete window.__uiProbeDwellEl;
     delete window.__uiProbeDwell;
     delete window.__uiProbeDwellStop;
+    delete window.__uiProbeSlowClickEl;
   }).catch(() => {});
 
   return findings;

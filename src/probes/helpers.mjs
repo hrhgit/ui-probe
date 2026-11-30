@@ -39,7 +39,8 @@ export async function ensureBrowserHelpers(page) {
         : [];
       if (cls.length) sel += '.' + cls.map(cssEscape).join('.');
       if (el.dataset && el.dataset.sid) {
-        sel += `[data-sid="${el.dataset.sid}"]`;
+        const escapedSid = String(el.dataset.sid).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        sel += `[data-sid="${escapedSid}"]`;
       }
       return sel;
     }
@@ -146,25 +147,30 @@ export async function ensureBrowserHelpers(page) {
         const dy = scrollsY ? 0 : el.scrollHeight - el.clientHeight;
         if (el.clientWidth === 0) continue;
 
-        const clips = cs.overflowX !== 'visible' || cs.overflowY !== 'visible';
-        if (clips) {
-          if (dx <= 2 && dy <= 2) continue;
-          if (cs.textOverflow === 'ellipsis' || cs.webkitLineClamp !== 'none') continue;
-        } else {
-          // For overflow:visible elements inside a roomy container, ignore tiny vertical
-          // baseline/glyph-ascender overhangs (e.g. Blink vs WebKit font metrics on line-height: 1).
-          if (dx <= 2 && dy <= 8) continue;
-        }
+        const clipsX = !scrollsX && cs.overflowX !== 'visible';
+        const clipsY = !scrollsY && cs.overflowY !== 'visible';
 
-        const minY = clips ? 2 : 8;
-        const amount = [dx > 2 ? `${Math.round(dx)}px wide` : '', dy > minY ? `${Math.round(dy)}px tall` : '']
+        const badX =
+          dx > 2 &&
+          !(clipsX && (cs.textOverflow === 'ellipsis' || cs.webkitLineClamp !== 'none'));
+        // For overflow-y: visible elements inside a roomy container, ignore tiny vertical
+        // baseline/glyph-ascender overhangs (e.g. Blink vs WebKit font metrics on line-height: 1).
+        const minY = clipsY ? 2 : 8;
+        const badY =
+          dy > minY &&
+          !(clipsY && cs.webkitLineClamp !== 'none');
+
+        if (!badX && !badY) continue;
+
+        const isClipped = (badX && clipsX) || (badY && clipsY);
+        const amount = [badX ? `${Math.round(dx)}px wide` : '', badY ? `${Math.round(dy)}px tall` : '']
           .filter(Boolean)
           .join(', ');
         const selector = describeSelector(el);
         issues.push({
-          key: `${clips ? 'clipped' : 'spills'}:${selector}`,
+          key: `${isClipped ? 'clipped' : 'spills'}:${selector}`,
           selector,
-          message: clips
+          message: isClipped
             ? `${selector} clips ${amount} of its content`
             : `${selector} content spills ${amount} past its box`,
         });

@@ -74,7 +74,37 @@ function deriveNameFromPath(relPath) {
   return path.basename(clean).replace(/\.html?$/i, '') || 'page';
 }
 
-function expandPositionalTargets(rawTargets, cwd) {
+const VALID_THEMES = new Set(['light', 'dark', 'no-preference']);
+
+function validateThemes(themes) {
+  for (const th of themes) {
+    if (!VALID_THEMES.has(th)) {
+      throw new Error(`Invalid theme "${th}"; expected light, dark, or no-preference`);
+    }
+  }
+  return themes;
+}
+
+function commonAncestorDir(dirs) {
+  if (!dirs.length) return process.cwd();
+  const resolved = dirs.map((d) => path.resolve(d));
+  const splitParts = resolved.map((d) => d.split(path.sep));
+  const rootPrefix = path.parse(resolved[0]).root;
+  const minLen = Math.min(...splitParts.map((p) => p.length));
+  const shared = [];
+  for (let i = 0; i < minLen; i++) {
+    const seg = splitParts[0][i];
+    if (splitParts.every((p) => p[i] === seg)) shared.push(seg);
+    else break;
+  }
+  if (shared.length === 0 || (shared.length === 1 && shared[0] === '')) {
+    return rootPrefix;
+  }
+  const joined = shared.join(path.sep);
+  return joined.length < rootPrefix.length ? rootPrefix : joined;
+}
+
+function expandPositionalTargets(rawTargets, searchDir) {
   const results = [];
   for (const raw of rawTargets) {
     if (/^https?:\/\//i.test(raw)) {
@@ -88,25 +118,25 @@ function expandPositionalTargets(rawTargets, cwd) {
 
     const hasGlob = /[*?{[]/.test(raw);
     if (hasGlob) {
-      const matched = fs.globSync(raw, { cwd }).sort();
+      const matched = fs.globSync(raw, { cwd: searchDir }).sort();
       if (!matched.length) {
         throw new Error(`Target glob matched no files: ${raw}`);
       }
       for (const rel of matched) {
-        const stat = fs.statSync(path.resolve(cwd, rel));
-        if (stat.isFile()) {
-          results.push({ name: deriveNameFromPath(rel), path: rel });
+        const abs = path.resolve(searchDir, rel);
+        if (fs.statSync(abs).isFile()) {
+          results.push({ name: deriveNameFromPath(rel), absPath: abs });
         }
       }
       continue;
     }
 
-    const abs = path.resolve(cwd, raw);
+    const abs = path.resolve(searchDir, raw);
     if (!fs.existsSync(abs)) {
       throw new Error(`Target file not found: ${raw}`);
     }
-    const rel = path.relative(cwd, abs).split(path.sep).join('/');
-    results.push({ name: deriveNameFromPath(rel), path: rel });
+    const relForName = path.relative(searchDir, abs).split(path.sep).join('/');
+    results.push({ name: deriveNameFromPath(relForName), absPath: abs });
   }
   return results;
 }
@@ -165,11 +195,11 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
   ];
 
   const defaultViewports = (opts.viewports ?? rawConfig.viewports ?? ['1280x800']).map(parseViewport);
-  const defaultThemes = opts.themes ?? rawConfig.themes ?? ['light'];
+  const defaultThemes = validateThemes(opts.themes ?? rawConfig.themes ?? ['light']);
 
   let configuredTargets = [];
   if (targets.length > 0) {
-    configuredTargets = expandPositionalTargets(targets, rootDir);
+    configuredTargets = expandPositionalTargets(targets, cwd);
   } else if (Array.isArray(rawConfig.targets) && rawConfig.targets.length > 0) {
     configuredTargets = rawConfig.targets;
   } else if (Array.isArray(rawConfig.entries) && rawConfig.entries.length > 0) {
@@ -180,19 +210,48 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
     throw new Error('No targets specified and no ui-probe.config.{mjs,js,json} found');
   }
 
+  const localAbsDirs = configuredTargets
+    .filter((t) => t.absPath)
+    .map((t) => path.dirname(t.absPath));
+  const effectiveRootDir = localAbsDirs.length
+    ? commonAncestorDir([rootDir, ...localAbsDirs])
+    : rootDir;
+
+  const usedTargetNames = new Map();
+  const allocTargetName = (baseName) => {
+    const count = (usedTargetNames.get(baseName) || 0) + 1;
+    usedTargetNames.set(baseName, count);
+    return count === 1 ? baseName : `${baseName}-${count}`;
+  };
+
   const jobs = [];
   for (const t of configuredTargets) {
-    const targetName = t.name || (t.path ? deriveNameFromPath(t.path) : 'target');
+    const rawName = t.name || (t.path ? deriveNameFromPath(t.path) : 'target');
+    const targetName = allocTargetName(rawName);
     const viewports = opts.viewports
       ? opts.viewports.map(parseViewport)
       : (t.viewports ? t.viewports.map(parseViewport) : defaultViewports);
-    const themes = opts.themes ? opts.themes : (t.themes || defaultThemes);
+    const themes = validateThemes(opts.themes ? opts.themes : (t.themes || defaultThemes));
     const states = normalizeStates(t.states);
     const targetPreload = [
       ...globalPreload,
       ...resolvePreloadList(t.preload, baseDir),
     ];
     const targetIgnore = [...new Set([...globalIgnore, ...toArray(t.ignore)])];
+
+    const resolvedRelPath = t.absPath
+      ? '/' + path.relative(effectiveRootDir, t.absPath).split(path.sep).join('/')
+      : (t.path ? (t.path.startsWith('/') ? t.path : '/' + t.path.replace(/^[./]+/, '')) : null);
+
+    const jobLayers = opts.layers
+      ? [...opts.layers]
+      : (t.layers ? [...t.layers] : [...layers]);
+    if (opts.mouse && !jobLayers.includes(2)) {
+      jobLayers.push(2);
+    }
+    const finalLayers = [...new Set(jobLayers.map(Number).filter((n) => [0, 1, 2].includes(n)))].sort((a, b) => a - b);
+    const jobDwellMs = opts.dwellMs ?? t.dwellMs ?? rawConfig.dwellMs ?? 3500;
+    const jobClock = opts.clock ?? t.clock ?? rawConfig.clock ?? 'virtual';
 
     for (const st of states) {
       for (const viewport of viewports) {
@@ -205,14 +264,14 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
             state: st.name,
             stateData: st.data,
             url: t.url || null,
-            path: t.path ? (t.path.startsWith('/') ? t.path : '/' + t.path.replace(/^[./]+/, '')) : null,
+            path: resolvedRelPath,
             viewport,
             theme,
             preload: targetPreload,
             ignore: targetIgnore,
-            layers: t.layers ? [...new Set([...t.layers, ...(opts.mouse ? [2] : [])])].sort((a, b) => a - b) : layers,
-            dwellMs: t.dwellMs ?? dwellMs,
-            clock: t.clock ?? clock,
+            layers: finalLayers,
+            dwellMs: jobDwellMs,
+            clock: jobClock,
             maxElements: t.maxElements ?? maxElements,
           });
         }
@@ -231,7 +290,7 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
 
   return {
     configPath,
-    rootDir,
+    rootDir: effectiveRootDir,
     start: rawConfig.start || null,
     concurrency,
     screenshots,

@@ -8,6 +8,17 @@ import { formatHumanReport } from './report.mjs';
 
 const require = createRequire(import.meta.url);
 
+function getSelfVersion() {
+  try {
+    const pkgPath = require.resolve('../package.json');
+    return JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
+  } catch {
+    return '0.0.0';
+  }
+}
+
+const VALID_THEMES = new Set(['light', 'dark', 'no-preference']);
+
 function printHelp() {
   process.stdout.write(`ui-probe - Headless concurrent UI interaction probe
 
@@ -32,11 +43,12 @@ Options:
   --chromium <path>        Explicit Chromium executable path
   --json                   Output JSON report on stdout
   --strict                 Treat warnings as failures (exit code 1)
+  -v, --version            Show version
   -h, --help               Show this help
 `);
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const positionals = [];
   const opts = {
     preload: [],
@@ -47,6 +59,10 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') {
       opts.help = true;
+      continue;
+    }
+    if (arg === '-v' || arg === '--version') {
+      opts.version = true;
       continue;
     }
     if (!arg.startsWith('--')) {
@@ -84,13 +100,14 @@ function parseArgs(argv) {
         opts.concurrency = n;
         break;
       }
-      case 'layers':
-        opts.layers = nextVal()
-          .split(',')
-          .map((s) => Number(s.trim()))
-          .filter((n) => [0, 1, 2].includes(n));
-        if (!opts.layers.length) throw new Error('--layers must include at least one of 0, 1, 2');
+      case 'layers': {
+        const parts = nextVal().split(',').map((s) => s.trim());
+        if (!parts.length || parts.some((p) => !/^[012]$/.test(p))) {
+          throw new Error('--layers must be a comma-separated list of 0, 1, 2');
+        }
+        opts.layers = [...new Set(parts.map(Number))];
         break;
+      }
       case 'dwell': {
         const ms = Number(nextVal());
         if (!Number.isFinite(ms) || ms < 100) throw new Error('--dwell must be >= 100ms');
@@ -106,9 +123,14 @@ function parseArgs(argv) {
       case 'viewports':
         opts.viewports = nextVal().split(',').map((s) => s.trim()).filter(Boolean);
         break;
-      case 'themes':
-        opts.themes = nextVal().split(',').map((s) => s.trim()).filter(Boolean);
+      case 'themes': {
+        const themes = nextVal().split(',').map((s) => s.trim()).filter(Boolean);
+        if (!themes.length || themes.some((t) => !VALID_THEMES.has(t))) {
+          throw new Error('--themes must be light, dark, or no-preference');
+        }
+        opts.themes = themes;
         break;
+      }
       case 'preload':
         opts.preload.push(nextVal());
         break;
@@ -184,6 +206,10 @@ export async function runCli(argv) {
   }
 
   const { positionals, opts } = parsed;
+  if (opts.version) {
+    process.stdout.write(getSelfVersion() + '\n');
+    return 0;
+  }
   if (opts.help || positionals.length === 0) {
     printHelp();
     return 0;

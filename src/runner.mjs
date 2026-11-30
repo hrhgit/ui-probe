@@ -27,6 +27,7 @@ export function resolveChromiumExecutable(explicitPath) {
   const cacheDirs = [
     path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
     path.join(os.homedir(), '.cache', 'ms-playwright'),
+    ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'ms-playwright')] : []),
   ];
 
   for (const cacheDir of cacheDirs) {
@@ -43,9 +44,13 @@ export function resolveChromiumExecutable(explicitPath) {
       const candidates = [
         path.join(cacheDir, dir, 'chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
         path.join(cacheDir, dir, 'chrome-headless-shell-mac-x64', 'chrome-headless-shell'),
+        path.join(cacheDir, dir, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+        path.join(cacheDir, dir, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe'),
         path.join(cacheDir, dir, 'chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
         path.join(cacheDir, dir, 'chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
         path.join(cacheDir, dir, 'chrome-linux', 'chrome'),
+        path.join(cacheDir, dir, 'chrome-linux64', 'chrome'),
+        path.join(cacheDir, dir, 'chrome-win64', 'chrome.exe'),
       ];
       for (const cand of candidates) {
         if (fs.existsSync(cand)) {
@@ -55,16 +60,22 @@ export function resolveChromiumExecutable(explicitPath) {
     }
   }
 
-  const systemMacChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-  if (fs.existsSync(systemMacChrome)) {
-    return { resolvedPath: systemMacChrome, launchExecutablePath: systemMacChrome, source: 'system-chrome' };
+  for (const sysPath of [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ]) {
+    if (fs.existsSync(sysPath)) {
+      return { resolvedPath: sysPath, launchExecutablePath: sysPath, source: 'system-chrome' };
+    }
   }
 
   return { resolvedPath: null, launchExecutablePath: null, source: 'not-found' };
 }
 
 function sanitizeShotName(jobId) {
-  return jobId.replace(/[^a-zA-Z0-9._-]+/g, '_') + '.png';
+  return jobId.replace(/:/g, '--').replace(/\//g, '__').replace(/[^a-zA-Z0-9._-]+/g, '_') + '.png';
 }
 
 async function runSingleJob(browser, job, plan, baseUrl) {
@@ -74,7 +85,7 @@ async function runSingleJob(browser, job, plan, baseUrl) {
   const consoleErrors = [];
   let screenshotPath = null;
 
-  const targetUrl = job.url || `${baseUrl}${job.path}`;
+  const targetUrl = job.url || new URL(job.path, baseUrl).href;
   const context = await browser.newContext({
     viewport: job.viewport,
     colorScheme: job.theme,
@@ -156,10 +167,12 @@ async function runSingleJob(browser, job, plan, baseUrl) {
       });
     }
 
-    const hasError = findings.some((f) => f.severity === 'error');
+    const hasFailure = plan.strict
+      ? findings.some((f) => f.severity === 'error' || f.severity === 'warning')
+      : findings.some((f) => f.severity === 'error');
     const shouldShot =
       plan.screenshots === 'always' ||
-      (plan.screenshots === 'fail' && hasError);
+      (plan.screenshots === 'fail' && hasFailure);
 
     if (shouldShot) {
       fs.mkdirSync(plan.screenshotDir, { recursive: true });
@@ -167,7 +180,7 @@ async function runSingleJob(browser, job, plan, baseUrl) {
       await page.screenshot({ path: screenshotPath });
     }
 
-    const ok = !hasError;
+    const ok = !hasFailure;
     return {
       id: job.id,
       target: job.target,
@@ -217,13 +230,13 @@ export async function runSuite(plan) {
     if (plan.start) {
       commandServer = await startCommandServer(plan.start, plan.rootDir);
     }
-    if (needsStaticServer) {
+    if (needsStaticServer && !commandServer?.baseUrl) {
       staticServer = await startStaticServer(plan.rootDir);
     }
 
     const chrom = resolveChromiumExecutable(plan.chromium);
-    if (!chrom.resolvedPath) {
-      throw new Error('Chromium executable not found. Run `ui-probe doctor` or install Playwright Chromium.');
+    if (!chrom.resolvedPath || !fs.existsSync(chrom.resolvedPath)) {
+      throw new Error(`Chromium executable not found${chrom.resolvedPath ? ` at ${chrom.resolvedPath}` : ''}. Run \`ui-probe doctor\` or install Playwright Chromium.`);
     }
 
     browser = await chromium.launch({
@@ -262,7 +275,7 @@ export async function runSuite(plan) {
     const passedJobs = results.filter((j) => j.ok).length;
 
     return {
-      ok: errors === 0,
+      ok: results.every((j) => j.ok),
       wallMs: Date.now() - suiteStart,
       concurrency: workerCount,
       summary: {

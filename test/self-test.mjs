@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from '../src/cli.mjs';
 import { loadRunPlan } from '../src/config.mjs';
 import { runSuite } from '../src/runner.mjs';
+import { startCommandServer } from '../src/server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
@@ -14,29 +18,36 @@ function rulesFor(report, targetName) {
   return job.findings.map((f) => f.rule);
 }
 
-test('L0+L1 concurrent suite detects DOM churn, hover escape, sibling shift, overflow, and passes clean fixture', async () => {
+test('L0+L1 concurrent suite detects DOM churn, hover escape, sibling shift, overflow, animated churn, and avoids false positives', async () => {
   const plan = await loadRunPlan({
     cwd: pkgRoot,
     targets: [
       'test/fixtures/flicker-idle.html',
       'test/fixtures/flicker-live.html',
+      'test/fixtures/flicker-animated.html',
       'test/fixtures/hover-jitter.html',
       'test/fixtures/hover-overflow.html',
+      'test/fixtures/swap-keys.html',
+      'test/fixtures/spinner-clean.html',
       'test/fixtures/clean.html',
     ],
     opts: {
       viewports: ['320x240'],
       layers: [0, 1],
-      concurrency: 5,
+      concurrency: 6,
       screenshots: 'never',
     },
   });
 
   const report = await runSuite(plan);
 
-  assert.equal(report.concurrency, 5);
+  assert.equal(report.concurrency, 6);
   assert.ok(rulesFor(report, 'flicker-idle').includes('dom-churn-recreate'));
   assert.ok(rulesFor(report, 'flicker-live').includes('dom-churn-recreate'));
+  assert.ok(
+    rulesFor(report, 'flicker-animated').includes('dom-churn-recreate'),
+    `Expected dom-churn-recreate for detached animated nodes, got ${rulesFor(report, 'flicker-animated')}`
+  );
 
   const jitterRules = rulesFor(report, 'hover-jitter');
   assert.ok(jitterRules.includes('hover-pointer-escape'), `Expected hover-pointer-escape, got ${jitterRules}`);
@@ -45,12 +56,22 @@ test('L0+L1 concurrent suite detects DOM churn, hover escape, sibling shift, ove
   const overflowRules = rulesFor(report, 'hover-overflow');
   assert.ok(overflowRules.includes('hover-layout-overflow'), `Expected hover-layout-overflow, got ${overflowRules}`);
 
-  const cleanJob = report.jobs.find((j) => j.target === 'clean');
-  assert.equal(cleanJob.ok, true, `Clean fixture should pass, got findings: ${JSON.stringify(cleanJob.findings)}`);
-  assert.equal(cleanJob.findings.length, 0, `Clean fixture should have 0 warnings/errors, got: ${JSON.stringify(cleanJob.findings)}`);
+  for (const cleanTarget of ['clean', 'swap-keys', 'spinner-clean']) {
+    const cleanJob = report.jobs.find((j) => j.target === cleanTarget);
+    assert.equal(
+      cleanJob.ok,
+      true,
+      `Fixture "${cleanTarget}" should pass, got findings: ${JSON.stringify(cleanJob.findings)}`
+    );
+    assert.equal(
+      cleanJob.findings.length,
+      0,
+      `Fixture "${cleanTarget}" should have 0 warnings/errors, got: ${JSON.stringify(cleanJob.findings)}`
+    );
+  }
 });
 
-test('L0+L1+L2 real mouse suite verifies edge oscillation, hover dwell instability, and clean fixture', async () => {
+test('L0+L1+L2 real mouse suite verifies edge oscillation, dwell instability (fresh target), slow-click drop, and clean fixture', async () => {
   const plan = await loadRunPlan({
     cwd: pkgRoot,
     targets: [
@@ -68,16 +89,119 @@ test('L0+L1+L2 real mouse suite verifies edge oscillation, hover dwell instabili
 
   const report = await runSuite(plan);
 
-  const flickerRules = rulesFor(report, 'flicker-idle');
-  assert.ok(flickerRules.includes('hover-dwell-unstable'), `Expected hover-dwell-unstable, got ${flickerRules}`);
+  const flickerJob = report.jobs.find((j) => j.target === 'flicker-idle');
+  const dwellFinding = flickerJob.findings.find((f) => f.rule === 'hover-dwell-unstable');
+  assert.ok(dwellFinding, `Expected hover-dwell-unstable, got ${JSON.stringify(flickerJob.findings)}`);
+  assert.equal(dwellFinding.evidence.startConnected, true);
+
+  const slowClickFinding = flickerJob.findings.find((f) => f.rule === 'slow-click-dropped');
+  assert.ok(slowClickFinding, `Expected slow-click-dropped, got ${JSON.stringify(flickerJob.findings)}`);
 
   const jitterRules = rulesFor(report, 'hover-jitter');
   assert.ok(
-    jitterRules.includes('hover-edge-oscillation') || jitterRules.includes('hover-pointer-escape'),
-    `Expected edge oscillation or escape, got ${jitterRules}`
+    jitterRules.includes('hover-edge-oscillation'),
+    `Expected Layer 2 hover-edge-oscillation, got ${jitterRules}`
   );
 
   const cleanJob = report.jobs.find((j) => j.target === 'clean');
   assert.equal(cleanJob.ok, true, `Clean fixture failed with L2: ${JSON.stringify(cleanJob.findings)}`);
   assert.equal(cleanJob.findings.length, 0, `Clean fixture had warnings with L2: ${JSON.stringify(cleanJob.findings)}`);
+});
+
+test('CLI parseArgs rejects trailing commas in --layers and invalid --themes', () => {
+  assert.throws(() => parseArgs(['run', '--layers', '1,']), /--layers/);
+  assert.throws(() => parseArgs(['run', '--layers', '9']), /--layers/);
+  assert.throws(() => parseArgs(['run', '--themes', 'bogus']), /--themes/);
+  assert.equal(parseArgs(['--version']).opts.version, true);
+});
+
+test('loadRunPlan deduplicates target names, honors CLI overrides over per-target config, and handles ../ paths', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-cfg-'));
+  try {
+    const subA = path.join(tmpDir, 'a');
+    const subB = path.join(tmpDir, 'b');
+    fs.mkdirSync(subA, { recursive: true });
+    fs.mkdirSync(subB, { recursive: true });
+    fs.writeFileSync(path.join(subA, 'panel.html'), '<button>A</button>');
+    fs.writeFileSync(path.join(subB, 'panel.html'), '<button>B</button>');
+    fs.writeFileSync(
+      path.join(subA, 'ui-probe.config.json'),
+      JSON.stringify({
+        targets: [
+          { name: 'dup', path: 'panel.html', layers: [0], dwellMs: 1200, clock: 'real' },
+          { name: 'dup', path: '../b/panel.html' },
+        ],
+      })
+    );
+
+    const planOverrides = await loadRunPlan({
+      cwd: subA,
+      opts: { layers: [1], dwellMs: 500, clock: 'virtual' },
+    });
+    assert.deepEqual(planOverrides.jobs.map((j) => j.target), ['dup', 'dup-2']);
+    assert.deepEqual(planOverrides.jobs[0].layers, [1]);
+    assert.equal(planOverrides.jobs[0].dwellMs, 500);
+    assert.equal(planOverrides.jobs[0].clock, 'virtual');
+
+    const planSibling = await loadRunPlan({
+      cwd: subA,
+      targets: ['../b/panel.html'],
+    });
+    assert.equal(fs.existsSync(path.join(planSibling.rootDir, planSibling.jobs[0].path)), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runner --strict fails report.ok on warnings and joins trailing-slash start.url cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-strict-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'warn.html'),
+      `<style>.row{display:flex;gap:8px}.b:active{border:4px solid red;padding:8px}</style>
+       <div class="row"><button class="b" type="button">Tap</button><span>Neighbor</span></div>`
+    );
+    const plan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['warn.html'],
+      opts: { viewports: ['320x200'], layers: [1], screenshots: 'never', strict: true },
+    });
+    const report = await runSuite(plan);
+    assert.equal(report.summary.errors, 0);
+    assert.ok(report.summary.warnings >= 1, 'Expected warning on :hover:active sibling shift');
+    assert.equal(report.ok, false, '--strict should set report.ok to false when warnings exist');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('startCommandServer drains >100KB stdout without deadlocking and shuts down cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-srv-'));
+  const scriptPath = path.join(tmpDir, 'noisy-server.mjs');
+  const http = await import('node:http');
+  const s = http.createServer();
+  await new Promise((r) => s.listen(0, '127.0.0.1', r));
+  const freePort = s.address().port;
+  await new Promise((r) => s.close(r));
+
+  fs.writeFileSync(
+    scriptPath,
+    `import http from 'node:http';
+const server = http.createServer((req, res) => { res.end('ok'); });
+server.listen(${freePort}, '127.0.0.1', () => {
+  for (let i = 0; i < 128; i++) process.stdout.write('log-line-' + i + '-' + 'x'.repeat(1024) + '\\n');
+});`
+  );
+
+  const srv = await startCommandServer(
+    { command: `node ${JSON.stringify(scriptPath)}`, url: `http://127.0.0.1:${freePort}/`, timeoutMs: 5000 },
+    tmpDir
+  );
+  try {
+    const res = await fetch(`http://127.0.0.1:${freePort}/`);
+    assert.equal(res.status, 200);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
