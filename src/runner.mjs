@@ -120,31 +120,43 @@ async function runSingleJob(browser, job, plan, baseUrl) {
       await page.clock.install();
     }
 
-    await page.goto(targetUrl, { waitUntil: 'load', timeout: 15000 });
+    const response = await page.goto(targetUrl, { waitUntil: 'load', timeout: 15000 });
+    const httpStatus = response ? response.status() : 0;
 
-    if (job.clock === 'virtual') {
-      await sleep(50);
-      await page.clock.runFor(500);
-      await sleep(50);
+    if (httpStatus >= 400) {
+      findings.push({
+        layer: 0,
+        rule: 'http-error',
+        severity: 'error',
+        selector: '(document)',
+        message: `Navigation to ${targetUrl} returned HTTP ${httpStatus}`,
+        hint: 'Verify the target path/URL and server route configuration.',
+      });
     } else {
-      await sleep(500);
-    }
-
-    if (job.layers.includes(0)) {
-      findings.push(...(await runLayer0(page, job)));
-    }
-
-    if (job.layers.includes(1)) {
-      const cdp = await context.newCDPSession(page);
-      try {
-        findings.push(...(await runLayer1(page, cdp, job)));
-      } finally {
-        await cdp.detach().catch(() => {});
+      if (job.clock === 'virtual') {
+        await sleep(50);
+        await page.clock.runFor(500);
+        await sleep(50);
+      } else {
+        await sleep(500);
       }
-    }
 
-    if (job.layers.includes(2)) {
-      findings.push(...(await runLayer2(page, job, findings)));
+      if (job.layers.includes(0)) {
+        findings.push(...(await runLayer0(page, job)));
+      }
+
+      if (job.layers.includes(1)) {
+        const cdp = await context.newCDPSession(page);
+        try {
+          findings.push(...(await runLayer1(page, cdp, job)));
+        } finally {
+          await cdp.detach().catch(() => {});
+        }
+      }
+
+      if (job.layers.includes(2)) {
+        findings.push(...(await runLayer2(page, job, findings)));
+      }
     }
 
     for (const msg of [...new Set(pageErrors)]) {

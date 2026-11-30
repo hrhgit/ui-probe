@@ -120,9 +120,12 @@ export function parseArgs(argv) {
         opts.clock = mode;
         break;
       }
-      case 'viewports':
-        opts.viewports = nextVal().split(',').map((s) => s.trim()).filter(Boolean);
+      case 'viewports': {
+        const viewports = nextVal().split(',').map((s) => s.trim()).filter(Boolean);
+        if (!viewports.length) throw new Error('--viewports requires at least one WxH value');
+        opts.viewports = viewports;
         break;
+      }
       case 'themes': {
         const themes = nextVal().split(',').map((s) => s.trim()).filter(Boolean);
         if (!themes.length || themes.some((t) => !VALID_THEMES.has(t))) {
@@ -210,7 +213,11 @@ export async function runCli(argv) {
     process.stdout.write(getSelfVersion() + '\n');
     return 0;
   }
-  if (opts.help || positionals.length === 0) {
+  const hasRunIntent = Boolean(
+    opts.config || opts.filter || opts.mouse || opts.layers ||
+    opts.viewports || opts.themes || opts.json || opts.strict || opts.dwellMs || opts.clock
+  );
+  if (opts.help || (positionals.length === 0 && !hasRunIntent)) {
     printHelp();
     return 0;
   }

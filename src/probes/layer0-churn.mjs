@@ -147,13 +147,17 @@ export async function runLayer0(page, job) {
         const parent = rec.target;
         if (!parent || parent.nodeType !== 1 || H.isIgnored(parent, ignoreSelectors)) continue;
 
+        for (const node of rec.addedNodes) {
+          if (node.nodeType === 1 && node.isConnected) {
+            recordAnimatedSubtree(node);
+          }
+        }
+
         const pool = removedPool.get(parent);
         if (!pool || !pool.length) continue;
 
         for (const node of rec.addedNodes) {
-          if (node.nodeType !== 1) continue;
-          if (node.isConnected) recordAnimatedSubtree(node);
-          if (!isFlagWorthy(node)) continue;
+          if (node.nodeType !== 1 || !isFlagWorthy(node)) continue;
           const sig = getSignature(node);
           let matchIdx = pool.findIndex((item) => item.key === sig.key);
           if (matchIdx < 0 && !sig.hasExplicitKey) {

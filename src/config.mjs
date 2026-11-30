@@ -23,10 +23,20 @@ export function parseViewport(vp) {
   if (typeof vp === 'string') {
     const m = vp.trim().match(/^(\d+)x(\d+)$/i);
     if (!m) throw new Error(`Invalid viewport "${vp}"; expected WxH (e.g. 320x280)`);
-    return { width: Number(m[1]), height: Number(m[2]) };
+    const width = Number(m[1]);
+    const height = Number(m[2]);
+    if (width < 1 || height < 1) {
+      throw new Error(`Invalid viewport "${vp}"; width and height must be >= 1`);
+    }
+    return { width, height };
   }
   if (vp && typeof vp === 'object' && Number.isFinite(vp.width) && Number.isFinite(vp.height)) {
-    return { width: Math.round(vp.width), height: Math.round(vp.height) };
+    const width = Math.round(vp.width);
+    const height = Math.round(vp.height);
+    if (width < 1 || height < 1) {
+      throw new Error(`Invalid viewport specification: width and height must be >= 1`);
+    }
+    return { width, height };
   }
   throw new Error(`Invalid viewport specification: ${JSON.stringify(vp)}`);
 }
@@ -197,11 +207,18 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
   const defaultViewports = (opts.viewports ?? rawConfig.viewports ?? ['1280x800']).map(parseViewport);
   const defaultThemes = validateThemes(opts.themes ?? rawConfig.themes ?? ['light']);
 
+  const hasStartUrl = Boolean(rawConfig.start && typeof rawConfig.start === 'object' && rawConfig.start.url);
+
   let configuredTargets = [];
   if (targets.length > 0) {
     configuredTargets = expandPositionalTargets(targets, cwd);
   } else if (Array.isArray(rawConfig.targets) && rawConfig.targets.length > 0) {
-    configuredTargets = rawConfig.targets;
+    configuredTargets = rawConfig.targets.map((t) => {
+      if (!hasStartUrl && !t.url && !t.absPath && t.path && !t.path.startsWith('/')) {
+        return { ...t, absPath: path.resolve(rootDir, t.path) };
+      }
+      return t;
+    });
   } else if (Array.isArray(rawConfig.entries) && rawConfig.entries.length > 0) {
     configuredTargets = expandPositionalTargets(rawConfig.entries, rootDir);
   } else if (rawConfig.url) {
@@ -241,7 +258,7 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
 
     const resolvedRelPath = t.absPath
       ? '/' + path.relative(effectiveRootDir, t.absPath).split(path.sep).join('/')
-      : (t.path ? (t.path.startsWith('/') ? t.path : '/' + t.path.replace(/^[./]+/, '')) : null);
+      : (t.path ? (hasStartUrl ? t.path : (t.path.startsWith('/') ? t.path : '/' + t.path.replace(/^[./]+/, ''))) : null);
 
     const jobLayers = opts.layers
       ? [...opts.layers]

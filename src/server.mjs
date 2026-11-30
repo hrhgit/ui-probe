@@ -140,17 +140,22 @@ export async function startCommandServer(startCfg, cwd) {
   };
 
   let closed = false;
-  const onSignal = () => {
+  const handleSignal = (sig) => {
     killGroup('SIGTERM');
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
+    process.kill(process.pid, sig);
   };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  const onSigint = () => handleSignal('SIGINT');
+  const onSigterm = () => handleSignal('SIGTERM');
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigterm);
 
   const close = async () => {
     if (closed) return;
     closed = true;
-    process.removeListener('SIGINT', onSignal);
-    process.removeListener('SIGTERM', onSignal);
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
     if (child.exitCode !== null) return;
 
     await new Promise((resolve) => {

@@ -103,7 +103,12 @@ export async function runLayer1(page, cdp, job) {
     await cdp.send('CSS.enable');
     await cdp.send('DOM.getDocument', { depth: 0 });
 
-    const baselineLayoutKeys = baselineLayout.map((i) => i.key);
+    const frozenBaseline = await page.evaluate((ignore) => {
+      return window.__uiProbeHelpers.checkLayoutIssues(ignore);
+    }, job.ignore);
+    const baselineLayoutKeys = [
+      ...new Set([...baselineLayout.map((i) => i.key), ...frozenBaseline.map((i) => i.key)]),
+    ];
 
     for (let i = 0; i < candidateCount; i++) {
       const prep = await page.evaluate(({ index, ignore }) => {
@@ -114,8 +119,14 @@ export async function runLayer1(page, cdp, job) {
         }
 
         const r = target.getBoundingClientRect();
-        const cx = r.left + r.width / 2;
-        const cy = r.top + r.height / 2;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const visLeft = Math.max(0, r.left);
+        const visTop = Math.max(0, r.top);
+        const visRight = Math.min(vw, r.right);
+        const visBottom = Math.min(vh, r.bottom);
+        const cx = (visLeft + visRight) / 2;
+        const cy = (visTop + visBottom) / 2;
         const cs = getComputedStyle(target);
         const pointerActive = cs.pointerEvents !== 'none';
         const hitEl = pointerActive ? document.elementFromPoint(cx, cy) : null;

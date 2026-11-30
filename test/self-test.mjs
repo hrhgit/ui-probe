@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from '../src/cli.mjs';
-import { loadRunPlan } from '../src/config.mjs';
+import { loadRunPlan, parseViewport } from '../src/config.mjs';
 import { runSuite } from '../src/runner.mjs';
 import { startCommandServer } from '../src/server.mjs';
 
@@ -202,6 +202,193 @@ server.listen(${freePort}, '127.0.0.1', () => {
     assert.equal(res.status, 200);
   } finally {
     await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('HTTP 404 navigation produces http-error and fails job', async () => {
+  const http = await import('node:http');
+  const server = http.createServer((req, res) => {
+    res.writeHead(404);
+    res.end('Not Found');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+
+  try {
+    const plan = await loadRunPlan({
+      cwd: pkgRoot,
+      targets: [`http://127.0.0.1:${port}/missing-page`],
+      opts: { viewports: ['320x240'], layers: [0, 1], screenshots: 'never' },
+    });
+    const report = await runSuite(plan);
+    assert.equal(report.ok, false);
+    assert.ok(report.jobs[0].findings.some((f) => f.rule === 'http-error'));
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('L0 catches dynamically mounted animated node recreated on later ticks', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-dyn-anim-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'dyn-anim.html'),
+      `<style>
+        .dot { display:inline-block; width:8px; height:8px; animation: spin 1s linear infinite; }
+        @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+      </style>
+      <div id="mount"></div>
+      <script>
+        setTimeout(() => {
+          document.getElementById('mount').innerHTML = '<span class="badge"><i class="dot"></i>Live</span>';
+        }, 600);
+        setTimeout(() => {
+          document.getElementById('mount').innerHTML = '<span class="badge"><i class="dot"></i>Live</span>';
+        }, 1200);
+      </script>`
+    );
+    const plan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['dyn-anim.html'],
+      opts: { viewports: ['320x200'], layers: [0], dwellMs: 2000, screenshots: 'never' },
+    });
+    const report = await runSuite(plan);
+    assert.equal(report.ok, false);
+    assert.ok(report.jobs[0].findings.some((f) => f.rule === 'dom-churn-recreate'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('L2 avoids false positive when button center is occluded and catches 3s polling in standalone L2 mode', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-l2-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'occluded.html'),
+      `<style>
+        body { margin: 20px; position: relative; }
+        .wrap { position: relative; width: 120px; height: 40px; }
+        #btn { width: 100%; height: 100%; }
+        .cover { position: absolute; left: 40px; top: 0; width: 40px; height: 40px; background: rgba(0,0,0,0.2); }
+      </style>
+      <div class="wrap">
+        <button id="btn" type="button">Occluded Center</button>
+        <div class="cover"></div>
+      </div>`
+    );
+    const occPlan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['occluded.html'],
+      opts: { viewports: ['320x200'], layers: [2], dwellMs: 1200, screenshots: 'never' },
+    });
+    const occReport = await runSuite(occPlan);
+    assert.equal(occReport.jobs[0].findings.length, 0, `Expected 0 findings, got ${JSON.stringify(occReport.jobs[0].findings)}`);
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'poll3s.html'),
+      `<ul id="list"></ul>
+       <script>
+         function draw() {
+           document.getElementById('list').innerHTML = '<li><button type="button" style="width:120px;height:36px">Row</button></li>';
+         }
+         draw();
+         setInterval(draw, 3000);
+       </script>`
+    );
+    const pollPlan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['poll3s.html'],
+      opts: { viewports: ['320x200'], layers: [2], dwellMs: 3500, screenshots: 'never' },
+    });
+    const pollReport = await runSuite(pollPlan);
+    assert.ok(
+      pollReport.jobs[0].findings.some((f) => f.rule === 'hover-dwell-unstable'),
+      `Expected standalone L2 with dwellMs=3500 to catch 3s polling, got ${JSON.stringify(pollReport.jobs[0].findings)}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('config ../ path loads 200 OK in runSuite and start.url subpath preserves relative prefix', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-paths-'));
+  const http = await import('node:http');
+  const seenUrls = [];
+  const server = http.createServer((req, res) => {
+    seenUrls.push(req.url);
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<button type="button">Settings</button>');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+
+  try {
+    const subA = path.join(tmpDir, 'a');
+    const subB = path.join(tmpDir, 'b');
+    fs.mkdirSync(subA, { recursive: true });
+    fs.mkdirSync(subB, { recursive: true });
+    fs.writeFileSync(path.join(subA, 'panel.html'), '<button type="button">A</button>');
+    fs.writeFileSync(path.join(subB, 'panel.html'), '<button type="button">B</button>');
+    fs.writeFileSync(
+      path.join(subA, 'ui-probe.config.json'),
+      JSON.stringify({
+        targets: [
+          { name: 'local-a', path: 'panel.html' },
+          { name: 'sibling-b', path: '../b/panel.html' },
+        ],
+      })
+    );
+    const cfgPlan = await loadRunPlan({ cwd: subA, opts: { layers: [0, 1], dwellMs: 200, screenshots: 'never' } });
+    const cfgReport = await runSuite(cfgPlan);
+    assert.equal(cfgReport.ok, true, `Sibling ../ path failed: ${JSON.stringify(cfgReport.jobs)}`);
+
+    const subpathCfg = path.join(tmpDir, 'subpath.config.json');
+    fs.writeFileSync(
+      subpathCfg,
+      JSON.stringify({
+        start: { command: 'node -e "setInterval(() => {}, 1000)"', url: `http://127.0.0.1:${port}/app/` },
+        targets: [{ name: 'settings', path: 'settings' }],
+      })
+    );
+    const subPlan = await loadRunPlan({ cwd: tmpDir, opts: { config: subpathCfg, layers: [1], screenshots: 'never' } });
+    const subReport = await runSuite(subPlan);
+    assert.equal(subReport.ok, true);
+    assert.ok(seenUrls.includes('/app/settings'), `Expected /app/settings, saw ${JSON.stringify(seenUrls)}`);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('parseViewport, --viewports validation, and flag-only runCli without explicit run subcommand', async () => {
+  assert.throws(() => parseViewport('0x0'), />= 1/);
+  assert.throws(() => parseViewport({ width: 0, height: 100 }), />= 1/);
+  assert.throws(() => parseArgs(['run', '--viewports', '']), /--viewports/);
+  assert.throws(() => parseArgs(['run', '--viewports', ',']), /--viewports/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-cli-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'ok.html'), '<button type="button">OK</button>');
+    const cfgPath = path.join(tmpDir, 'ui-probe.config.json');
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        targets: [{ name: 'ok', path: 'ok.html', layers: [1], screenshots: 'never' }],
+      })
+    );
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const execFileAsync = promisify(execFile);
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [path.join(pkgRoot, 'bin/ui-probe.mjs'), '--config', cfgPath, '--screenshots', 'never', '--json'],
+      { cwd: tmpDir }
+    );
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.summary.totalJobs, 1);
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

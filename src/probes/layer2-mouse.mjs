@@ -11,7 +11,7 @@ async function advancePause(page, job, ms) {
   }
 }
 
-async function resolveTargetTargetState(page, desc, ignore, slotName) {
+async function resolveTargetState(page, desc, ignore, slotName) {
   return page.evaluate(({ d, ign, slot }) => {
     const H = window.__uiProbeHelpers;
     let el = null;
@@ -144,7 +144,7 @@ export async function runLayer2(page, job, priorFindings = []) {
 
   for (const desc of descriptors) {
     // 1. Multi-edge hover oscillation check using freshly resolved live element
-    const edgeTarget = await resolveTargetTargetState(page, desc, job.ignore, '__uiProbeCurrentEl');
+    const edgeTarget = await resolveTargetState(page, desc, job.ignore, '__uiProbeCurrentEl');
     if (edgeTarget.skip) continue;
 
     for (const pt of edgeTarget.edgePoints) {
@@ -200,7 +200,7 @@ export async function runLayer2(page, job, priorFindings = []) {
     }
 
     // 2. Hover dwell check on a freshly resolved live element
-    const dwellTarget = await resolveTargetTargetState(page, desc, job.ignore, '__uiProbeDwellEl');
+    const dwellTarget = await resolveTargetState(page, desc, job.ignore, '__uiProbeDwellEl');
     if (dwellTarget.skip) continue;
 
     await page.mouse.move(dwellTarget.cx, dwellTarget.cy);
@@ -209,6 +209,7 @@ export async function runLayer2(page, job, priorFindings = []) {
       if (!el || !el.isConnected) return false;
       window.__uiProbeDwell = {
         startConnected: true,
+        startedHovered: el.matches(':hover'),
         detached: false,
         hoverLost: false,
         samples: 0,
@@ -217,7 +218,7 @@ export async function runLayer2(page, job, priorFindings = []) {
         window.__uiProbeDwell.samples += 1;
         if (!el.isConnected) {
           window.__uiProbeDwell.detached = true;
-        } else if (!el.matches(':hover')) {
+        } else if (window.__uiProbeDwell.startedHovered && !el.matches(':hover')) {
           window.__uiProbeDwell.hoverLost = true;
         }
       }, 200);
@@ -227,23 +228,26 @@ export async function runLayer2(page, job, priorFindings = []) {
 
     if (!armed) continue;
 
-    const dwellMs = Math.min(job.dwellMs, 2200);
-    if (job.clock === 'virtual') {
-      let rem = dwellMs;
-      while (rem > 0) {
-        const chunk = Math.min(500, rem);
-        await page.clock.runFor(chunk);
-        await sleep(35);
-        rem -= chunk;
+    const dwellMs = job.clock === 'virtual' ? job.dwellMs : Math.min(job.dwellMs, 4000);
+    let dwellRes = null;
+    try {
+      if (job.clock === 'virtual') {
+        let rem = dwellMs;
+        while (rem > 0) {
+          const chunk = Math.min(500, rem);
+          await page.clock.runFor(chunk);
+          await sleep(35);
+          rem -= chunk;
+        }
+      } else {
+        await sleep(dwellMs);
       }
-    } else {
-      await sleep(dwellMs);
+    } finally {
+      dwellRes = await page.evaluate(() => {
+        window.__uiProbeDwellStop?.();
+        return window.__uiProbeDwell;
+      }).catch(() => null);
     }
-
-    const dwellRes = await page.evaluate(() => {
-      window.__uiProbeDwellStop?.();
-      return window.__uiProbeDwell;
-    });
 
     if (dwellRes && dwellRes.startConnected && dwellRes.detached) {
       pushFinding({
@@ -270,7 +274,7 @@ export async function runLayer2(page, job, priorFindings = []) {
   // 3. Non-destructive slow-click check on a freshly resolved connected interactive element
   let slowClickTarget = null;
   for (const desc of descriptors) {
-    const resolved = await resolveTargetTargetState(page, desc, job.ignore, '__uiProbeSlowClickEl');
+    const resolved = await resolveTargetState(page, desc, job.ignore, '__uiProbeSlowClickEl');
     if (!resolved.skip) {
       slowClickTarget = resolved;
       break;
@@ -281,24 +285,28 @@ export async function runLayer2(page, job, priorFindings = []) {
     await page.mouse.move(slowClickTarget.cx, slowClickTarget.cy);
     const armedClick = await page.evaluate(() => Boolean(window.__uiProbeSlowClickEl?.isConnected));
     if (armedClick) {
+      const holdMs = job.clock === 'virtual'
+        ? Math.max(1100, job.dwellMs)
+        : Math.min(Math.max(1100, job.dwellMs), 4000);
+      let stillConnected = true;
       await page.mouse.down();
-
-      const holdMs = Math.min(Math.max(1100, job.dwellMs), 3200);
-      if (job.clock === 'virtual') {
-        let rem = holdMs;
-        while (rem > 0) {
-          const chunk = Math.min(500, rem);
-          await page.clock.runFor(chunk);
-          await sleep(35);
-          rem -= chunk;
+      try {
+        if (job.clock === 'virtual') {
+          let rem = holdMs;
+          while (rem > 0) {
+            const chunk = Math.min(500, rem);
+            await page.clock.runFor(chunk);
+            await sleep(35);
+            rem -= chunk;
+          }
+        } else {
+          await sleep(holdMs);
         }
-      } else {
-        await sleep(holdMs);
+        stillConnected = await page.evaluate(() => Boolean(window.__uiProbeSlowClickEl?.isConnected));
+      } finally {
+        await page.mouse.move(slowClickTarget.offX, slowClickTarget.offY).catch(() => {});
+        await page.mouse.up().catch(() => {});
       }
-
-      const stillConnected = await page.evaluate(() => Boolean(window.__uiProbeSlowClickEl?.isConnected));
-      await page.mouse.move(slowClickTarget.offX, slowClickTarget.offY);
-      await page.mouse.up();
 
       if (!stillConnected) {
         pushFinding({
