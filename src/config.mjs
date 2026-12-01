@@ -193,6 +193,7 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
   const dwellMs = opts.dwellMs ?? rawConfig.dwellMs ?? 3500;
   const clock = opts.clock ?? rawConfig.clock ?? 'virtual';
   const maxElements = rawConfig.maxElements ?? 120;
+  const deviceScaleFactor = rawConfig.deviceScaleFactor ?? 1;
   const screenshots = opts.screenshots ?? rawConfig.screenshots ?? 'fail';
   const screenshotDir = path.resolve(
     opts.screenshotDir ? cwd : baseDir,
@@ -320,6 +321,7 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
     concurrency,
     screenshots,
     screenshotDir,
+    deviceScaleFactor,
     chromium: opts.chromium || rawConfig.chromium || null,
     json: Boolean(opts.json),
     strict: Boolean(opts.strict),

@@ -45,6 +45,31 @@ export async function ensureBrowserHelpers(page) {
       return sel;
     }
 
+    const SKIP_INTERNAL_CLIP_TAGS = new Set([
+      'INPUT',
+      'TEXTAREA',
+      'SELECT',
+      'SVG',
+      'IMG',
+      'VIDEO',
+      'CANVAS',
+      'IFRAME',
+    ]);
+
+    function compileIgnoreSelector(ignoreSelectors = []) {
+      const valid = [];
+      for (const s of ignoreSelectors) {
+        if (!s || typeof s !== 'string') continue;
+        try {
+          document.documentElement.matches(s);
+          valid.push(s);
+        } catch {
+          // ignore malformed user selector
+        }
+      }
+      return valid.length ? valid.join(', ') : '';
+    }
+
     function isIgnored(el, ignoreSelectors = []) {
       if (!el || el.nodeType !== 1) return false;
       if (el.id && el.id.startsWith('__ui_probe')) return true;
@@ -91,9 +116,9 @@ export async function ensureBrowserHelpers(page) {
       return true;
     }
 
-    function checkLayoutIssues(ignoreSelectors = []) {
+    function checkLayoutIssues(ignoreSelectors = [], rootEl = document.body) {
       const issues = [];
-      if (!document.body) return issues;
+      if (!document.body || !rootEl || !rootEl.isConnected) return issues;
 
       const vw = window.innerWidth;
       const vh = window.innerHeight;
@@ -104,111 +129,140 @@ export async function ensureBrowserHelpers(page) {
         (/(auto|scroll)/.test(bodyCs.overflowY) && document.body.scrollHeight > vh + 2) ||
         (rootCs.overflowY === 'visible' && bodyCs.overflowY === 'visible' && document.documentElement.scrollHeight > vh + 2);
 
-      const flagged = [];
-      const inFlagged = (el) => flagged.some((f) => f.contains(el));
-      const all = [document.body, ...document.body.querySelectorAll('*')];
+      const combinedIgnore =
+        typeof ignoreSelectors === 'string' ? ignoreSelectors : compileIgnoreSelector(ignoreSelectors);
+      const matchesIgnore = (el) =>
+        Boolean((el.id && el.id.startsWith('__ui_probe')) || (combinedIgnore && el.matches(combinedIgnore)));
 
-      for (const el of all) {
-        if (issues.length >= 16) break;
-        if (el.closest('[data-allow-overflow]') || isIgnored(el, ignoreSelectors) || inFlagged(el)) continue;
+      if (
+        document.documentElement.hasAttribute('data-allow-overflow') ||
+        matchesIgnore(document.documentElement) ||
+        rootCs.display === 'none' ||
+        rootCs.visibility === 'hidden' ||
+        Number(rootCs.opacity) <= 0.01
+      ) {
+        return issues;
+      }
 
-        const cs = getComputedStyle(el);
-        if (!hasVisibleOpacity(el)) continue;
+      let initScrollX = /(auto|scroll)/.test(rootCs.overflowX);
+      let initScrollY = rootScrollsY || /(auto|scroll)/.test(rootCs.overflowY);
+      let initEllipsis = rootCs.textOverflow === 'ellipsis' || rootCs.webkitLineClamp !== 'none';
 
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 && r.height === 0) continue;
-
-        let insideScrollX = false;
-        let insideScrollY = rootScrollsY;
-        let insideEllipsis = false;
-        for (let p = el.parentElement; p; p = p.parentElement) {
-          const pcs = getComputedStyle(p);
-          if (/(auto|scroll)/.test(pcs.overflowX)) insideScrollX = true;
-          if (/(auto|scroll)/.test(pcs.overflowY)) insideScrollY = true;
-          if (pcs.textOverflow === 'ellipsis' || pcs.webkitLineClamp !== 'none') insideEllipsis = true;
-        }
-
-        const over = [];
-        const overAxes = [];
-        if (!insideScrollX && !insideEllipsis) {
-          if (r.right > vw + 1.5) {
-            over.push(`right by ${Math.round(r.right - vw)}px`);
-            overAxes.push('right');
+      if (rootEl !== document.body) {
+        for (let p = rootEl.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+          if (p.hasAttribute('data-allow-overflow') || matchesIgnore(p)) return issues;
+          const pcs = p === document.body ? bodyCs : getComputedStyle(p);
+          if (pcs.display === 'none' || pcs.visibility === 'hidden' || Number(pcs.opacity) <= 0.01) {
+            return issues;
           }
-          if (r.left < -1.5) {
-            over.push(`left by ${Math.round(-r.left)}px`);
-            overAxes.push('left');
-          }
+          if (/(auto|scroll)/.test(pcs.overflowX)) initScrollX = true;
+          if (/(auto|scroll)/.test(pcs.overflowY)) initScrollY = true;
+          if (pcs.textOverflow === 'ellipsis' || pcs.webkitLineClamp !== 'none') initEllipsis = true;
         }
-        if (!insideScrollY) {
-          if (r.bottom > vh + 1.5) {
-            over.push(`bottom by ${Math.round(r.bottom - vh)}px`);
-            overAxes.push('bottom');
-          }
-          if (r.top < -1.5) {
-            over.push(`top by ${Math.round(-r.top)}px`);
-            overAxes.push('top');
-          }
-        }
+      }
 
-        if (over.length) {
-          const selector = describeSelector(el);
-          issues.push({
-            key: `viewport:${selector}:${overAxes.join(',')}`,
-            selector,
-            message: `${selector} extends past viewport (${over.join(', ')})`,
-          });
-          flagged.push(el);
-          continue;
-        }
+      function visit(el, insideScrollX, insideScrollY, insideEllipsis) {
+        if (issues.length >= 16) return;
+        if (el.hasAttribute('data-allow-overflow') || matchesIgnore(el)) return;
 
-        const SKIP_INTERNAL_CLIP_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'SVG', 'IMG', 'VIDEO', 'CANVAS', 'IFRAME']);
-        if (SKIP_INTERNAL_CLIP_TAGS.has(el.tagName)) continue;
+        const cs = el === document.body ? bodyCs : getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01) return;
 
         const scrollsX = /(auto|scroll)/.test(cs.overflowX);
         const scrollsY = /(auto|scroll)/.test(cs.overflowY);
-        if ((scrollsX && scrollsY) || cs.display === 'inline') continue;
+        const r = el.getBoundingClientRect();
 
-        const dx = scrollsX || insideEllipsis ? 0 : el.scrollWidth - el.clientWidth;
-        const dy = scrollsY ? 0 : el.scrollHeight - el.clientHeight;
-        if (el.clientWidth === 0) continue;
+        if (r.width !== 0 || r.height !== 0) {
+          const over = [];
+          const overAxes = [];
+          if (!insideScrollX && !insideEllipsis) {
+            if (r.right > vw + 1.5) {
+              over.push(`right by ${Math.round(r.right - vw)}px`);
+              overAxes.push('right');
+            }
+            if (r.left < -1.5) {
+              over.push(`left by ${Math.round(-r.left)}px`);
+              overAxes.push('left');
+            }
+          }
+          if (!insideScrollY) {
+            if (r.bottom > vh + 1.5) {
+              over.push(`bottom by ${Math.round(r.bottom - vh)}px`);
+              overAxes.push('bottom');
+            }
+            if (r.top < -1.5) {
+              over.push(`top by ${Math.round(-r.top)}px`);
+              overAxes.push('top');
+            }
+          }
 
-        const clipsX = !scrollsX && cs.overflowX !== 'visible';
-        const clipsY = !scrollsY && cs.overflowY !== 'visible';
+          if (over.length) {
+            const selector = describeSelector(el);
+            issues.push({
+              key: `viewport:${selector}:${overAxes.join(',')}`,
+              selector,
+              message: `${selector} extends past viewport (${over.join(', ')})`,
+            });
+            return;
+          }
 
-        const badX =
-          dx > 2 &&
-          !(clipsX && (cs.textOverflow === 'ellipsis' || cs.webkitLineClamp !== 'none'));
-        // For overflow-y: visible elements inside a roomy container, ignore tiny vertical
-        // baseline/glyph-ascender overhangs (e.g. Blink vs WebKit font metrics on line-height: 1).
-        const minY = clipsY ? 2 : 8;
-        const badY =
-          dy > minY &&
-          !(clipsY && cs.webkitLineClamp !== 'none');
+          if (
+            !SKIP_INTERNAL_CLIP_TAGS.has(el.tagName) &&
+            !(scrollsX && scrollsY) &&
+            cs.display !== 'inline' &&
+            el.clientWidth !== 0
+          ) {
+            const dx = scrollsX || insideEllipsis ? 0 : el.scrollWidth - el.clientWidth;
+            const dy = scrollsY ? 0 : el.scrollHeight - el.clientHeight;
+            const clipsX = !scrollsX && cs.overflowX !== 'visible';
+            const clipsY = !scrollsY && cs.overflowY !== 'visible';
 
-        if (!badX && !badY) continue;
+            const badX =
+              dx > 2 &&
+              !(clipsX && (cs.textOverflow === 'ellipsis' || cs.webkitLineClamp !== 'none'));
+            // For overflow-y: visible elements inside a roomy container, ignore tiny vertical
+            // baseline/glyph-ascender overhangs (e.g. Blink vs WebKit font metrics on line-height: 1).
+            const minY = clipsY ? 2 : 8;
+            const badY =
+              dy > minY &&
+              !(clipsY && cs.webkitLineClamp !== 'none');
 
-        const isClipped = (badX && clipsX) || (badY && clipsY);
-        const amount = [badX ? `${Math.round(dx)}px wide` : '', badY ? `${Math.round(dy)}px tall` : '']
-          .filter(Boolean)
-          .join(', ');
-        const selector = describeSelector(el);
-        issues.push({
-          key: `${isClipped ? 'clipped' : 'spills'}:${selector}`,
-          selector,
-          message: isClipped
-            ? `${selector} clips ${amount} of its content`
-            : `${selector} content spills ${amount} past its box`,
-        });
-        flagged.push(el);
+            if (badX || badY) {
+              const isClipped = (badX && clipsX) || (badY && clipsY);
+              const amount = [badX ? `${Math.round(dx)}px wide` : '', badY ? `${Math.round(dy)}px tall` : '']
+                .filter(Boolean)
+                .join(', ');
+              const selector = describeSelector(el);
+              issues.push({
+                key: `${isClipped ? 'clipped' : 'spills'}:${selector}`,
+                selector,
+                message: isClipped
+                  ? `${selector} clips ${amount} of its content`
+                  : `${selector} content spills ${amount} past its box`,
+              });
+              return;
+            }
+          }
+        }
+
+        const childScrollX = insideScrollX || scrollsX;
+        const childScrollY = insideScrollY || scrollsY;
+        const childEllipsis =
+          insideEllipsis || cs.textOverflow === 'ellipsis' || cs.webkitLineClamp !== 'none';
+        for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+          if (issues.length >= 16) break;
+          visit(c, childScrollX, childScrollY, childEllipsis);
+        }
       }
 
+      visit(rootEl, initScrollX, initScrollY, initEllipsis);
       return issues;
     }
 
     window.__uiProbeHelpers = {
       INTERACTIVE_SELECTOR: interactiveSelector,
       describeSelector,
+      compileIgnoreSelector,
       isIgnored,
       isVisibleElement,
       isClickablePointer,

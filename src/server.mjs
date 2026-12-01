@@ -25,7 +25,7 @@ const MIME_TYPES = {
 export async function startStaticServer(rootDir) {
   const root = path.resolve(rootDir);
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       let pathname;
@@ -46,19 +46,34 @@ export async function startStaticServer(rootDir) {
         return;
       }
 
-      if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
+      let st = await fs.promises.stat(filePath).catch(() => null);
+      if (st && st.isDirectory()) {
         filePath = path.join(filePath, 'index.html');
+        st = await fs.promises.stat(filePath).catch(() => null);
       }
 
-      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      if (!st || !st.isFile()) {
         res.writeHead(404);
         res.end('Not found');
         return;
       }
 
       const ext = path.extname(filePath).toLowerCase();
+      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+      if (st.size <= 1048576) {
+        const data = await fs.promises.readFile(filePath);
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Length': data.length,
+          'Cache-Control': 'no-store',
+        });
+        res.end(data);
+        return;
+      }
+
       res.writeHead(200, {
-        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Content-Type': contentType,
+        'Content-Length': st.size,
         'Cache-Control': 'no-store',
       });
       const stream = fs.createReadStream(filePath);
@@ -68,7 +83,7 @@ export async function startStaticServer(rootDir) {
       });
       stream.pipe(res);
     } catch (err) {
-      res.writeHead(500);
+      if (!res.headersSent) res.writeHead(500);
       res.end(err.message);
     }
   });
@@ -99,7 +114,7 @@ async function waitForHttpReady(url, timeoutMs, proc) {
     } catch {
       // keep polling
     }
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 100));
   }
   throw new Error(`Timed out waiting for server at ${url}`);
 }

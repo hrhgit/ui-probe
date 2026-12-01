@@ -601,3 +601,98 @@ test('L0 counts all 5 unkeyed items, dialogs do not hang, --ignore preserves :is
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('scale & regression: ~1500-node SPA catches ancestor tooltip overflow, :hover escape, :active shift, L2 edge oscillation, and 300-row keyed L0 churn quickly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-scale-'));
+  try {
+    const cells = [];
+    for (let i = 0; i < 80; i++) {
+      cells.push(`
+        <div class="c c-${i % 15}"><div class="d1"><div class="d2"><div class="d3"><div class="d4">
+        <div class="d5"><div class="d6"><div class="d7"><div class="d8"><div class="d9">
+          <span class="lbl"><i></i>${i}</span>
+          <button type="button" class="b b-${i % 15}">B${i}</button>
+        </div></div></div></div></div></div></div></div></div></div>`);
+    }
+    cells[9] = `
+      <div class="c card-tip"><div class="d1"><div class="d2">
+        <button type="button" class="b-tip">TipBtn</button>
+        <div class="tip">Overflowing tooltip panel</div>
+      </div></div></div>`;
+    cells[10] = `
+      <div class="c"><button type="button" class="escape-b">EscapeBtn</button></div>`;
+    cells[11] = `
+      <div class="c"><button type="button" class="active-shift">ActiveBtn</button><span class="sib">Sib</span></div>`;
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'scale-spa.html'),
+      `<!doctype html><meta charset="utf-8">
+       <style>
+         * { box-sizing: border-box; margin: 0; padding: 0; }
+         body { width: 1280px; height: 800px; overflow: hidden; display: grid; grid-template-columns: repeat(10, 1fr); grid-template-rows: repeat(8, 1fr); font: 11px/1.2 sans-serif; }
+         .c { position: relative; border: 1px solid #eee; display: flex; align-items: center; padding: 2px; }
+         button { font-size: 10px; padding: 2px 6px; border: 1px solid #bbb; background: #fafafa; }
+         button:hover { background: #e8e8e8; }
+         .tip { display: none; position: absolute; left: 40px; top: 0; width: 220px; background: #111; color: #fff; }
+         .card-tip:hover .tip { display: block; }
+         .escape-b:hover { transform: translateY(-6px); }
+         .active-shift:active { border: 4px solid #c00; padding: 8px; }
+       </style>
+       <body>${cells.join('')}</body>`
+    );
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'keyed-300.html'),
+      `<ul id="list"></ul>
+       <script>
+         let rev = false;
+         function draw() {
+           rev = !rev;
+           const rows = [];
+           for (let k = 0; k < 300; k++) {
+             const i = rev ? (299 - k) : k;
+             rows.push('<li data-id="r-' + i + '"><button type="button">Row ' + i + '</button></li>');
+           }
+           document.getElementById('list').innerHTML = rows.join('');
+         }
+         draw();
+         setInterval(draw, 500);
+       </script>`
+    );
+
+    const spaPlan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['scale-spa.html'],
+      opts: { viewports: ['1280x800'], layers: [0, 1, 2], dwellMs: 1200, screenshots: 'never' },
+    });
+    const spaReport = await runSuite(spaPlan);
+    const spaRules = spaReport.jobs[0].findings.map((f) => f.rule);
+    assert.ok(spaRules.includes('hover-layout-overflow'), `Expected hover-layout-overflow, got ${spaRules}`);
+    assert.ok(spaRules.includes('hover-pointer-escape'), `Expected hover-pointer-escape, got ${spaRules}`);
+    assert.ok(spaRules.includes('sibling-layout-shift'), `Expected sibling-layout-shift on :active, got ${spaRules}`);
+    assert.ok(spaRules.includes('hover-edge-oscillation'), `Expected hover-edge-oscillation in L2, got ${spaRules}`);
+    assert.ok(
+      spaReport.jobs[0].durationMs < 6000,
+      `Expected ~1500-node SPA L0+L1+L2 to complete < 6000ms, took ${spaReport.jobs[0].durationMs}ms`
+    );
+
+    const churnPlan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['keyed-300.html'],
+      opts: { viewports: ['400x300'], layers: [0], dwellMs: 1200, screenshots: 'never' },
+    });
+    const churnReport = await runSuite(churnPlan);
+    const churnFinding = churnReport.jobs[0].findings.find((f) => f.rule === 'dom-churn-recreate');
+    assert.ok(churnFinding, 'Expected dom-churn-recreate on 300-row keyed reverse list');
+    assert.ok(
+      churnFinding.evidence.recreatedCount >= 300,
+      `Expected recreatedCount >= 300, got ${churnFinding.evidence.recreatedCount}`
+    );
+    assert.ok(
+      churnReport.jobs[0].durationMs < 6000,
+      `Expected 300-row keyed L0 churn to complete < 6000ms, took ${churnReport.jobs[0].durationMs}ms`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

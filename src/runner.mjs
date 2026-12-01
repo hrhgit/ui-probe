@@ -78,7 +78,7 @@ function sanitizeShotName(jobId) {
   return jobId.replace(/:/g, '--').replace(/\//g, '__').replace(/[^a-zA-Z0-9._-]+/g, '_') + '.png';
 }
 
-async function runSingleJob(browser, job, plan, bases) {
+async function runSingleJob(browser, job, plan, bases, preloadCache) {
   const startedAt = Date.now();
   const findings = [];
   const pageErrors = [];
@@ -92,7 +92,7 @@ async function runSingleJob(browser, job, plan, bases) {
   const context = await browser.newContext({
     viewport: job.viewport,
     colorScheme: job.theme,
-    deviceScaleFactor: 2,
+    deviceScaleFactor: plan.deviceScaleFactor ?? 1,
   });
 
   try {
@@ -107,7 +107,11 @@ async function runSingleJob(browser, job, plan, bases) {
     });
 
     for (const preloadFile of job.preload) {
-      const content = fs.readFileSync(preloadFile, 'utf8');
+      let content = preloadCache.get(preloadFile);
+      if (content === undefined) {
+        content = fs.readFileSync(preloadFile, 'utf8');
+        preloadCache.set(preloadFile, content);
+      }
       await context.addInitScript({ content });
     }
 
@@ -140,9 +144,9 @@ async function runSingleJob(browser, job, plan, bases) {
       });
     } else {
       if (job.clock === 'virtual') {
-        await sleep(50);
+        await sleep(20);
         await page.clock.runFor(500);
-        await sleep(50);
+        await sleep(20);
       } else {
         await sleep(500);
       }
@@ -277,6 +281,14 @@ export async function runSuite(plan) {
       staticBaseUrl: staticServer?.baseUrl || '',
       commandBaseUrl: commandServer?.baseUrl || '',
     };
+    const preloadCache = new Map();
+    for (const j of plan.jobs) {
+      for (const pf of j.preload) {
+        if (!preloadCache.has(pf)) {
+          preloadCache.set(pf, fs.readFileSync(pf, 'utf8'));
+        }
+      }
+    }
     const workerCount = Math.min(plan.concurrency, plan.jobs.length);
     const results = new Array(plan.jobs.length);
     let nextIdx = 0;
@@ -285,7 +297,7 @@ export async function runSuite(plan) {
       while (true) {
         const idx = nextIdx++;
         if (idx >= plan.jobs.length) break;
-        results[idx] = await runSingleJob(browser, plan.jobs[idx], plan, bases);
+        results[idx] = await runSingleJob(browser, plan.jobs[idx], plan, bases, preloadCache);
       }
     };
 

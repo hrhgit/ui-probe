@@ -5,7 +5,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function advancePause(page, job, ms) {
   if (job.clock === 'virtual') {
     await page.clock.runFor(ms);
-    await sleep(35);
+    await sleep(12);
   } else {
     await sleep(ms);
   }
@@ -35,11 +35,32 @@ async function resolveTargetState(page, desc, ignore, slotName) {
     }
 
     if (!el && Number.isInteger(d.fallbackIdx)) {
-      const candidate = [...document.querySelectorAll('*')].filter(
-        (n) => n.matches(H.INTERACTIVE_SELECTOR) || H.isClickablePointer(n)
-      )[d.fallbackIdx];
-      if (candidate && H.isVisibleElement(candidate, ign)) {
-        el = candidate;
+      const combinedIgnore = H.compileIgnoreSelector(ign);
+      const matchesIgnore = (n) =>
+        Boolean((n.id && n.id.startsWith('__ui_probe')) || (combinedIgnore && n.matches(combinedIgnore)));
+      let count = 0;
+      function findByIdx(node, parentCursor) {
+        if (!node || el) return;
+        if (matchesIgnore(node)) return;
+        const cs = getComputedStyle(node);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01) return;
+        const isSemantic = node !== document.body && node.matches(H.INTERACTIVE_SELECTOR);
+        const isPointer = node !== document.body && !isSemantic && cs.cursor === 'pointer' && parentCursor !== 'pointer';
+        if (isSemantic || isPointer) {
+          if (count === d.fallbackIdx) {
+            el = node;
+            return;
+          }
+          count += 1;
+        }
+        const nextCursor = node === document.body ? 'auto' : cs.cursor;
+        for (let c = node.firstElementChild; c && !el; c = c.nextElementSibling) {
+          findByIdx(c, nextCursor);
+        }
+      }
+      if (document.body) findByIdx(document.body, 'auto');
+      if (el && !H.isVisibleElement(el, ign)) {
+        el = null;
       }
     }
 
@@ -72,6 +93,7 @@ async function resolveTargetState(page, desc, ignore, slotName) {
       skip: false,
       selector: H.describeSelector(el),
       disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+      rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
       cx,
       cy,
       offX,
@@ -87,23 +109,101 @@ async function resolveTargetState(page, desc, ignore, slotName) {
 export async function runLayer2(page, job, priorFindings = []) {
   await ensureBrowserHelpers(page);
 
-  const preferredSelectors = [
-    ...new Set(priorFindings.flatMap((f) => [f.selector, f.container].filter(Boolean))),
+  const l0Ran = job.layers.includes(0);
+  const l1Ran = job.layers.includes(1);
+  const isRealClock = job.clock === 'real';
+
+  const l1EdgeSelectors = [
+    ...new Set(
+      priorFindings
+        .filter(
+          (f) =>
+            f.layer === 1 &&
+            ['hover-pointer-escape', 'sibling-layout-shift', 'hover-hit-occluded', 'hover-layout-overflow'].includes(f.rule)
+        )
+        .flatMap((f) => [f.selector, f.container].filter(Boolean))
+    ),
+  ];
+  const l0DwellSelectors = [
+    ...new Set(
+      priorFindings
+        .filter((f) => f.layer === 0 && f.rule === 'dom-churn-recreate')
+        .flatMap((f) => [f.selector, f.container].filter(Boolean))
+    ),
   ];
 
-  const descriptors = await page.evaluate(({ ignore, preferred }) => {
+  const edgePreferred = !l1Ran
+    ? [...new Set([...l1EdgeSelectors, ...l0DwellSelectors])]
+    : l1EdgeSelectors;
+  const dwellPreferred = l0DwellSelectors;
+
+  const edgeFlaggedCap = 8;
+  const edgeUnflaggedCap = l1Ran ? 2 : 6;
+  const dwellFlaggedCap = 4;
+  const dwellUnflaggedCap = l0Ran
+    ? l0DwellSelectors.length > 0
+      ? 1
+      : isRealClock
+        ? 1
+        : 2
+    : isRealClock
+      ? 2
+      : 4;
+
+  const { edgeDescriptors, dwellDescriptors } = await page.evaluate(({
+    ignore,
+    edgePref,
+    dwellPref,
+    edgeFlagCap,
+    edgeUnflagCap,
+    dwellFlagCap,
+    dwellUnflagCap,
+  }) => {
     const H = window.__uiProbeHelpers;
-    const isInteractiveOrPointer = (el) => el.matches(H.INTERACTIVE_SELECTOR) || H.isClickablePointer(el);
-    const all = document.body ? [...document.body.querySelectorAll('*')].filter(isInteractiveOrPointer) : [];
-    const chosen = [];
-    const chosenSet = new Set();
+    const combinedIgnore = H.compileIgnoreSelector(ignore);
+    const matchesIgnore = (el) =>
+      Boolean((el.id && el.id.startsWith('__ui_probe')) || (combinedIgnore && el.matches(combinedIgnore)));
 
-    const tryAdd = (el) => {
-      if (!el || chosenSet.has(el) || !H.isVisibleElement(el, ignore)) return false;
-      const r = el.getBoundingClientRect();
-      if (r.width < 6 || r.height < 6) return false;
-      chosenSet.add(el);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const all = [];
+    const allSet = new Set();
+    const fallbackIdxMap = new Map();
 
+    function collect(el, parentCursor) {
+      if (matchesIgnore(el)) return;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01) return;
+
+      const isBody = el === document.body;
+      if (!isBody) {
+        const isSemantic = el.matches(H.INTERACTIVE_SELECTOR);
+        const isPointer = !isSemantic && cs.cursor === 'pointer' && parentCursor !== 'pointer';
+        if (isSemantic || isPointer) {
+          const idx = fallbackIdxMap.size;
+          fallbackIdxMap.set(el, idx);
+          const r = el.getBoundingClientRect();
+          if (r.width >= 6 && r.height >= 6 && r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh) {
+            all.push(el);
+            allSet.add(el);
+          }
+        }
+      }
+
+      const nextCursor = isBody ? 'auto' : cs.cursor;
+      for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+        collect(c, nextCursor);
+      }
+    }
+
+    if (document.body && !matchesIgnore(document.documentElement)) {
+      const rootCs = getComputedStyle(document.documentElement);
+      if (rootCs.display !== 'none' && rootCs.visibility !== 'hidden' && Number(rootCs.opacity) > 0.01) {
+        collect(document.body, 'auto');
+      }
+    }
+
+    const toDescriptor = (el) => {
       const selector = H.describeSelector(el);
       let nth = -1;
       try {
@@ -111,33 +211,85 @@ export async function runLayer2(page, job, priorFindings = []) {
       } catch {
         nth = -1;
       }
-      const fallbackIdx = all.indexOf(el);
-      chosen.push({ selector, nth, fallbackIdx });
-      return true;
+      return {
+        selector,
+        nth,
+        fallbackIdx: fallbackIdxMap.get(el) ?? -1,
+      };
     };
 
-    for (const sel of preferred) {
-      try {
-        for (const el of document.querySelectorAll(sel)) {
-          const target = isInteractiveOrPointer(el)
-            ? el
-            : [...el.querySelectorAll('*')].find(isInteractiveOrPointer);
-          if (target) tryAdd(target);
-          if (chosen.length >= 12) break;
-        }
-      } catch {
-        // compound descriptor from L0/L1; ignore if not direct queryable selector
+    const classSig = (el) => {
+      const cls = typeof el.className === 'string'
+        ? el.className.trim().split(/\s+/).filter(Boolean).sort().join('.')
+        : '';
+      return `${el.tagName}.${cls}`;
+    };
+
+    const findInteractiveInSubtree = (root) => {
+      if (allSet.has(root)) return root;
+      for (const d of root.querySelectorAll('*')) {
+        if (allSet.has(d)) return d;
       }
-      if (chosen.length >= 12) break;
-    }
+      return null;
+    };
 
-    for (const el of all) {
-      if (chosen.length >= 10) break;
-      tryAdd(el);
-    }
+    const buildSelection = (preferredSels, flagCap, unflagCap) => {
+      const out = [];
+      const chosenSet = new Set();
+      let flaggedCount = 0;
 
-    return chosen;
-  }, { ignore: job.ignore, preferred: preferredSelectors });
+      for (const sel of preferredSels) {
+        if (flaggedCount >= flagCap) break;
+        try {
+          for (const el of document.querySelectorAll(sel)) {
+            const target = findInteractiveInSubtree(el);
+            if (target && !chosenSet.has(target)) {
+              chosenSet.add(target);
+              out.push(toDescriptor(target));
+              flaggedCount += 1;
+              if (flaggedCount >= flagCap) break;
+            }
+          }
+        } catch {
+          // ignore non-queryable compound selector
+        }
+      }
+
+      let unflaggedCount = 0;
+      const seenSigs = new Set();
+      for (const el of all) {
+        if (unflaggedCount >= unflagCap) break;
+        if (chosenSet.has(el)) continue;
+        const sig = classSig(el);
+        if (seenSigs.has(sig)) continue;
+        seenSigs.add(sig);
+        chosenSet.add(el);
+        out.push(toDescriptor(el));
+        unflaggedCount += 1;
+      }
+      for (const el of all) {
+        if (unflaggedCount >= unflagCap) break;
+        if (chosenSet.has(el)) continue;
+        chosenSet.add(el);
+        out.push(toDescriptor(el));
+        unflaggedCount += 1;
+      }
+      return out;
+    };
+
+    return {
+      edgeDescriptors: buildSelection(edgePref, edgeFlagCap, edgeUnflagCap),
+      dwellDescriptors: buildSelection(dwellPref, dwellFlagCap, dwellUnflagCap),
+    };
+  }, {
+    ignore: job.ignore,
+    edgePref: edgePreferred,
+    dwellPref: dwellPreferred,
+    edgeFlagCap: edgeFlaggedCap,
+    edgeUnflagCap: edgeUnflaggedCap,
+    dwellFlagCap: dwellFlaggedCap,
+    dwellUnflagCap: dwellUnflaggedCap,
+  });
 
   const findings = [];
   const seen = new Set();
@@ -148,17 +300,17 @@ export async function runLayer2(page, job, priorFindings = []) {
     findings.push(f);
   };
 
-  for (const desc of descriptors) {
-    // 1. Multi-edge hover oscillation check using freshly resolved live element
+  // 1. Multi-edge hover oscillation check on flagged + representative elements
+  for (const desc of edgeDescriptors) {
     const edgeTarget = await resolveTargetState(page, desc, job.ignore, '__uiProbeCurrentEl');
     if (edgeTarget.skip) continue;
 
     for (const pt of edgeTarget.edgePoints) {
       await page.mouse.move(edgeTarget.offX, edgeTarget.offY);
-      await sleep(20);
       const boundOk = await page.evaluate(() => {
         const el = window.__uiProbeCurrentEl;
         if (!el || !el.isConnected) return false;
+        void document.body?.offsetHeight;
         window.__uiProbeEdgeLog = { enter: 0, leave: 0 };
         const onEnter = () => { window.__uiProbeEdgeLog.enter += 1; };
         const onLeave = () => { window.__uiProbeEdgeLog.leave += 1; };
@@ -179,11 +331,30 @@ export async function runLayer2(page, job, priorFindings = []) {
 
         await page.mouse.move(pt.x, pt.y);
         await advancePause(page, job, 120);
-        // Tangent subpixel nudge triggers Chromium hit-test re-evaluation at the same edge distance
-        await page.mouse.move(tangentX, tangentY);
-        await advancePause(page, job, 120);
-        await page.mouse.move(pt.x, pt.y);
-        await advancePause(page, job, 100);
+
+        const quick = await page.evaluate((br) => {
+          const el = window.__uiProbeCurrentEl;
+          if (!el || !el.isConnected) return { disconnected: true };
+          const log = window.__uiProbeEdgeLog || { enter: 0, leave: 0 };
+          if (log.enter !== 1 || log.leave !== 0 || !el.matches(':hover')) {
+            return { stationary: false };
+          }
+          const r = el.getBoundingClientRect();
+          const moved =
+            Math.abs(r.left - br.left) >= 0.5 ||
+            Math.abs(r.top - br.top) >= 0.5 ||
+            Math.abs(r.right - br.right) >= 0.5 ||
+            Math.abs(r.bottom - br.bottom) >= 0.5;
+          return { stationary: !moved };
+        }, edgeTarget.rect).catch(() => ({ stationary: false }));
+
+        if (!quick.disconnected && !quick.stationary) {
+          // Tangent subpixel nudge triggers Chromium hit-test re-evaluation at the same edge distance
+          await page.mouse.move(tangentX, tangentY);
+          await advancePause(page, job, 120);
+          await page.mouse.move(pt.x, pt.y);
+          await advancePause(page, job, 100);
+        }
       } finally {
         edgeStats = await page.evaluate(() => {
           window.__uiProbeEdgeCleanup?.();
@@ -208,8 +379,10 @@ export async function runLayer2(page, job, priorFindings = []) {
         break;
       }
     }
+  }
 
-    // 2. Hover dwell check on a freshly resolved live element
+  // 2. Hover dwell check on flagged + representative live elements
+  for (const desc of dwellDescriptors) {
     const dwellTarget = await resolveTargetState(page, desc, job.ignore, '__uiProbeDwellEl');
     if (dwellTarget.skip) continue;
 
@@ -246,7 +419,7 @@ export async function runLayer2(page, job, priorFindings = []) {
         while (rem > 0) {
           const chunk = Math.min(500, rem);
           await page.clock.runFor(chunk);
-          await sleep(35);
+          await sleep(15);
           rem -= chunk;
         }
       } else {
@@ -282,8 +455,17 @@ export async function runLayer2(page, job, priorFindings = []) {
   }
 
   // 3. Non-destructive slow-click check on a freshly resolved enabled connected element
+  const candidatePool = [];
+  const seenDescs = new Set();
+  for (const desc of [...dwellDescriptors, ...edgeDescriptors]) {
+    const dk = `${desc.selector}::${desc.nth}`;
+    if (seenDescs.has(dk)) continue;
+    seenDescs.add(dk);
+    candidatePool.push(desc);
+  }
+
   let slowClickTarget = null;
-  for (const desc of descriptors) {
+  for (const desc of candidatePool) {
     const resolved = await resolveTargetState(page, desc, job.ignore, '__uiProbeSlowClickEl');
     if (!resolved.skip) {
       if (!slowClickTarget) slowClickTarget = resolved;
@@ -309,7 +491,7 @@ export async function runLayer2(page, job, priorFindings = []) {
           while (rem > 0) {
             const chunk = Math.min(500, rem);
             await page.clock.runFor(chunk);
-            await sleep(35);
+            await sleep(15);
             rem -= chunk;
           }
         } else {

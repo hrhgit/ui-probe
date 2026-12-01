@@ -1,28 +1,52 @@
 import { ensureBrowserHelpers } from './helpers.mjs';
 
-async function getNodeIdsForExpressions(cdp, expressions) {
-  const nodeIds = [];
-  for (const expr of expressions) {
-    let objectId = null;
-    let resolved = null;
-    try {
+async function resolveObjectArrayNodeIds(cdp, expression, count, objectGroup) {
+  const nodeIds = new Array(count).fill(null);
+  if (count <= 0) return nodeIds;
+
+  const EVAL_CHUNK = 1000;
+  const REQ_CONCURRENCY = 64;
+  try {
+    for (let start = 0; start < count; start += EVAL_CHUNK) {
+      const end = Math.min(count, start + EVAL_CHUNK);
       const evalRes = await cdp.send('Runtime.evaluate', {
-        expression: expr,
+        expression: `${expression}.slice(${start}, ${end})`,
+        objectGroup,
         returnByValue: false,
       });
-      objectId = evalRes?.result?.objectId || null;
-      if (objectId) {
-        const req = await cdp.send('DOM.requestNode', { objectId });
-        if (req?.nodeId) resolved = req.nodeId;
+      const arrayObjectId = evalRes?.result?.objectId;
+      if (!arrayObjectId) continue;
+
+      const propsRes = await cdp.send('Runtime.getProperties', {
+        objectId: arrayObjectId,
+        ownProperties: true,
+      });
+
+      const entries = [];
+      for (const prop of propsRes?.result || []) {
+        if (!/^\d+$/.test(prop.name)) continue;
+        const objectId = prop.value?.objectId;
+        if (!objectId) continue;
+        entries.push({ idx: start + Number(prop.name), objectId });
       }
-    } catch {
-      // ignore detached / unresolvable nodes
-    } finally {
-      if (objectId) {
-        await cdp.send('Runtime.releaseObject', { objectId }).catch(() => {});
+
+      for (let i = 0; i < entries.length; i += REQ_CONCURRENCY) {
+        const batch = entries.slice(i, i + REQ_CONCURRENCY);
+        const resolved = await Promise.all(
+          batch.map((entry) =>
+            cdp
+              .send('DOM.requestNode', { objectId: entry.objectId })
+              .then((req) => req?.nodeId || null)
+              .catch(() => null)
+          )
+        );
+        for (let k = 0; k < batch.length; k++) {
+          nodeIds[batch[k].idx] = resolved[k];
+        }
       }
     }
-    nodeIds.push(resolved);
+  } finally {
+    await cdp.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {});
   }
   return nodeIds;
 }
@@ -58,34 +82,369 @@ export async function runLayer1(page, cdp, job) {
     });
   }
 
-  // Disable transitions & CSS animations temporarily so steady-state geometry is measured
-  await page.evaluate(() => {
-    const s = document.createElement('style');
-    s.id = '__ui_probe_no_transition';
-    s.textContent = '*, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; animation: none !important; }';
-    (document.head || document.documentElement).appendChild(s);
-    if (document.body) void document.body.offsetHeight;
-  });
-
   try {
-    const candidateCount = await page.evaluate(({ ignore, maxElements }) => {
+    const setupAndDiscovery = await page.evaluate(({
+      ignore,
+      maxElements,
+      baselineKeys,
+      precomputePrep,
+    }) => {
+      // 1. Disable transitions & CSS animations temporarily so steady-state geometry is measured
+      const styleEl = document.createElement('style');
+      styleEl.id = '__ui_probe_no_transition';
+      styleEl.textContent = '*, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; animation: none !important; }';
+      (document.head || document.documentElement).appendChild(styleEl);
+      if (document.body) void document.body.offsetHeight;
+
       const H = window.__uiProbeHelpers;
-      const raw = document.body ? [...document.body.querySelectorAll('*')] : [];
-      const pointerNodes = raw.filter((el) => !el.matches(H.INTERACTIVE_SELECTOR) && H.isClickablePointer(el));
+      const combinedIgnore = H.compileIgnoreSelector(ignore);
+      window.__uiProbeIgnore = combinedIgnore;
+
+      const frozenBaseline = document.body ? H.checkLayoutIssues(combinedIgnore) : [];
+      const baselineSet = new Set(baselineKeys);
+      for (const item of frozenBaseline) baselineSet.add(item.key);
+      window.__uiProbeBaselineKeys = baselineSet;
+
+      if (!document.body) {
+        return { targets: [], uniqueCount: 0, globalPoolCount: 0 };
+      }
+
+      const matchesIgnore = (el) =>
+        Boolean((el.id && el.id.startsWith('__ui_probe')) || (combinedIgnore && el.matches(combinedIgnore)));
+
+      if (matchesIgnore(document.documentElement)) {
+        return { targets: [], uniqueCount: 0, globalPoolCount: 0 };
+      }
+      const rootCs = getComputedStyle(document.documentElement);
+      if (rootCs.display === 'none' || rootCs.visibility === 'hidden' || Number(rootCs.opacity) <= 0.01) {
+        return { targets: [], uniqueCount: 0, globalPoolCount: 0 };
+      }
+
+      // 2. Analyze CSSOM stylesheets to discover which selectors can actually match :hover / :active / :focus*
+      const HOVER_RE = /:hover(?![a-zA-Z0-9_-])/;
+      const ACTIVE_RE = /:active(?![a-zA-Z0-9_-])/;
+      const FOCUS_RE = /:focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/;
+      const STRIP_TOP_RE = /^(:hover|:active|:focus-visible|:focus-within|:focus|::[a-zA-Z0-9_-]+(?:\([^)]*\))?|:(?:before|after|first-line|first-letter)(?![a-zA-Z0-9_-]))/;
+
+      let cssomComplete = true;
+      let hoverAll = false;
+      let activeAll = false;
+      let focusAll = false;
+      const hoverSelSet = new Set();
+      const activeSelSet = new Set();
+      const focusSelSet = new Set();
+
+      function splitTopLevel(str, isDelim) {
+        const parts = [];
+        let dp = 0;
+        let db = 0;
+        let q = null;
+        let esc = false;
+        let start = 0;
+        for (let i = 0; i < str.length; i++) {
+          const ch = str[i];
+          if (esc) {
+            esc = false;
+            continue;
+          }
+          if (ch === '\\') {
+            esc = true;
+            continue;
+          }
+          if (q) {
+            if (ch === q) q = null;
+            continue;
+          }
+          if (ch === '"' || ch === "'") q = ch;
+          else if (ch === '(') dp++;
+          else if (ch === ')' && dp > 0) dp--;
+          else if (ch === '[') db++;
+          else if (ch === ']' && db > 0) db--;
+          else if (dp === 0 && db === 0 && isDelim(ch)) {
+            const p = str.slice(start, i).trim();
+            if (p) parts.push(p);
+            start = i + 1;
+          }
+        }
+        const tail = str.slice(start).trim();
+        if (tail) parts.push(tail);
+        return parts;
+      }
+
+      function stripTopLevelPseudoTokens(compound) {
+        let out = '';
+        let dp = 0;
+        let db = 0;
+        let q = null;
+        let esc = false;
+        for (let i = 0; i < compound.length; i++) {
+          const ch = compound[i];
+          if (esc) {
+            out += ch;
+            esc = false;
+            continue;
+          }
+          if (ch === '\\') {
+            out += ch;
+            esc = true;
+            continue;
+          }
+          if (q) {
+            out += ch;
+            if (ch === q) q = null;
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            out += ch;
+            q = ch;
+            continue;
+          }
+          if (ch === '(') dp++;
+          else if (ch === ')' && dp > 0) dp--;
+          else if (ch === '[') db++;
+          else if (ch === ']' && db > 0) db--;
+          else if (dp === 0 && db === 0 && ch === ':') {
+            const m = compound.slice(i).match(STRIP_TOP_RE);
+            if (m) {
+              i += m[0].length - 1;
+              continue;
+            }
+          }
+          out += ch;
+        }
+        return out.trim();
+      }
+
+      function pseudoInsideParensOrHas(sel) {
+        if (/:has\(/i.test(sel)) return { h: HOVER_RE.test(sel), a: ACTIVE_RE.test(sel), f: FOCUS_RE.test(sel) };
+        let h = false;
+        let a = false;
+        let f = false;
+        let dp = 0;
+        let db = 0;
+        let q = null;
+        let esc = false;
+        for (let i = 0; i < sel.length; i++) {
+          const ch = sel[i];
+          if (esc) { esc = false; continue; }
+          if (ch === '\\') { esc = true; continue; }
+          if (q) { if (ch === q) q = null; continue; }
+          if (ch === '"' || ch === "'") q = ch;
+          else if (ch === '(') dp++;
+          else if (ch === ')' && dp > 0) dp--;
+          else if (ch === '[') db++;
+          else if (ch === ']' && db > 0) db--;
+          else if (dp > 0 && db === 0 && ch === ':') {
+            const rest = sel.slice(i);
+            if (HOVER_RE.test(rest) && rest.startsWith(':hover')) h = true;
+            else if (ACTIVE_RE.test(rest) && rest.startsWith(':active')) a = true;
+            else if (FOCUS_RE.test(rest) && rest.startsWith(':focus')) f = true;
+          }
+        }
+        return { h, a, f };
+      }
+
+      function processSelectorText(selText, nestedInRule) {
+        const list = splitTopLevel(selText, (c) => c === ',');
+        for (const complexSel of list) {
+          const hasH = HOVER_RE.test(complexSel);
+          const hasA = ACTIVE_RE.test(complexSel);
+          const hasF = FOCUS_RE.test(complexSel);
+          if (!hasH && !hasA && !hasF) continue;
+
+          if (nestedInRule || complexSel.includes('&')) {
+            if (hasH) hoverAll = true;
+            if (hasA) activeAll = true;
+            if (hasF) focusAll = true;
+            continue;
+          }
+
+          const parenFlags = pseudoInsideParensOrHas(complexSel);
+          if (parenFlags.h) hoverAll = true;
+          if (parenFlags.a) activeAll = true;
+          if (parenFlags.f) focusAll = true;
+
+          const compounds = splitTopLevel(complexSel, (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '>' || c === '+' || c === '~');
+          for (const comp of compounds) {
+            const ch = !parenFlags.h && HOVER_RE.test(comp);
+            const ca = !parenFlags.a && ACTIVE_RE.test(comp);
+            const cf = !parenFlags.f && FOCUS_RE.test(comp);
+            if (!ch && !ca && !cf) continue;
+
+            const base = stripTopLevelPseudoTokens(comp);
+            if (!base || base === '*') {
+              if (ch) hoverAll = true;
+              if (ca) activeAll = true;
+              if (cf) focusAll = true;
+              continue;
+            }
+            let valid = false;
+            try {
+              document.documentElement.matches(base);
+              valid = true;
+            } catch {
+              valid = false;
+            }
+            if (!valid) {
+              if (ch) hoverAll = true;
+              if (ca) activeAll = true;
+              if (cf) focusAll = true;
+              continue;
+            }
+            if (ch && !hoverAll) hoverSelSet.add(base);
+            if (ca && !activeAll) activeSelSet.add(base);
+            if (cf && !focusAll) focusSelSet.add(base);
+          }
+        }
+      }
+
+      function walkRules(rules, nestedInRule) {
+        for (let i = 0; i < rules.length; i++) {
+          const rule = rules[i];
+          if (typeof rule.selectorText === 'string') {
+            processSelectorText(rule.selectorText, nestedInRule);
+            if (rule.cssRules && rule.cssRules.length) {
+              walkRules(rule.cssRules, true);
+            }
+          } else if (rule.styleSheet) {
+            walkSheet(rule.styleSheet);
+          } else if (rule.cssRules) {
+            walkRules(rule.cssRules, nestedInRule);
+          } else if (rule.type === 3) {
+            cssomComplete = false;
+          }
+        }
+      }
+
+      function walkSheet(sheet) {
+        if (!sheet) return;
+        try {
+          if (sheet.href && sheet.rules === null) {
+            cssomComplete = false;
+            return;
+          }
+          const rules = sheet.cssRules;
+          if (!rules) {
+            cssomComplete = false;
+            return;
+          }
+          walkRules(rules, false);
+        } catch {
+          cssomComplete = false;
+        }
+      }
+
+      for (const sheet of document.styleSheets) {
+        if (!cssomComplete) break;
+        walkSheet(sheet);
+      }
+      if (cssomComplete && Array.isArray(document.adoptedStyleSheets)) {
+        for (const sheet of document.adoptedStyleSheets) {
+          if (!cssomComplete) break;
+          walkSheet(sheet);
+        }
+      }
+
+      let hoverSel = '';
+      let activeSel = '';
+      let focusSel = '';
+      if (cssomComplete) {
+        if (!hoverAll && hoverSelSet.size) {
+          hoverSel = [...hoverSelSet].join(', ');
+          try { document.documentElement.matches(hoverSel); } catch { hoverAll = true; }
+        }
+        if (!activeAll && activeSelSet.size) {
+          activeSel = [...activeSelSet].join(', ');
+          try { document.documentElement.matches(activeSel); } catch { activeAll = true; }
+        }
+        if (!focusAll && focusSelSet.size) {
+          focusSel = [...focusSelSet].join(', ');
+          try { document.documentElement.matches(focusSel); } catch { focusAll = true; }
+        }
+      }
+
+      // 3. Single-pass candidate & visible pool DFS
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const interactiveAncestors = new Set();
+      for (const ia of document.body.querySelectorAll(H.INTERACTIVE_SELECTOR)) {
+        if (matchesIgnore(ia)) continue;
+        for (let p = ia.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+          if (interactiveAncestors.has(p)) break;
+          interactiveAncestors.add(p);
+        }
+      }
+
+      const pointerAncestors = new Set();
+      const visibleSet = new WeakSet();
+      const globalPool = [];
+      const visibleNodes = [];
+
+      function visit(el, parentCursor) {
+        if (matchesIgnore(el)) return;
+        if (el.shadowRoot) cssomComplete = false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01) return;
+
+        const r = el.getBoundingClientRect();
+        const isVisible =
+          r.width >= 2 &&
+          r.height >= 2 &&
+          r.right > 0 &&
+          r.left < vw &&
+          r.bottom > 0 &&
+          r.top < vh;
+
+        if (isVisible && el !== document.body) {
+          visibleSet.add(el);
+          if (globalPool.length < 200) {
+            globalPool.push({
+              el,
+              left: r.left,
+              top: r.top,
+              width: r.width,
+              height: r.height,
+            });
+          }
+
+          const isSemantic = el.matches(H.INTERACTIVE_SELECTOR);
+          const isPointer = !isSemantic && cs.cursor === 'pointer' && parentCursor !== 'pointer';
+          if (isPointer) {
+            for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+              if (pointerAncestors.has(p)) break;
+              pointerAncestors.add(p);
+            }
+          }
+          visibleNodes.push({
+            el,
+            isDirect: isSemantic || isPointer,
+            rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
+            pointerActive: cs.pointerEvents !== 'none',
+          });
+        }
+
+        const nextCursor = el === document.body ? 'auto' : cs.cursor;
+        for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+          visit(c, nextCursor);
+        }
+      }
+
+      visit(document.body, 'auto');
+
       const groupCounts = new Map();
-      const targets = [];
+      const rawTargets = [];
+      const COMPONENT_SEL = 'li, [class*="card"], [class*="row"], [class*="item"]';
 
-      for (const el of raw) {
-        if (targets.length >= maxElements) break;
-        if (!H.isVisibleElement(el, ignore)) continue;
-
-        const isDirect = el.matches(H.INTERACTIVE_SELECTOR) || H.isClickablePointer(el);
-        const isContainerCandidate =
-          !isDirect &&
-          el.matches('li, [class*="card"], [class*="row"], [class*="item"]') &&
-          (el.querySelector(H.INTERACTIVE_SELECTOR) !== null || pointerNodes.some((p) => el.contains(p)));
-        if (!isDirect && !isContainerCandidate) {
-          continue;
+      for (const item of visibleNodes) {
+        if (rawTargets.length >= maxElements) break;
+        const el = item.el;
+        if (!item.isDirect) {
+          if (
+            !el.matches(COMPONENT_SEL) ||
+            (!interactiveAncestors.has(el) && !pointerAncestors.has(el))
+          ) {
+            continue;
+          }
         }
 
         const parentSel = el.parentElement ? H.describeSelector(el.parentElement) : 'root';
@@ -94,138 +453,347 @@ export async function runLayer1(page, cdp, job) {
         const prev = groupCounts.get(grp) || 0;
         if (prev >= 6) continue;
         groupCounts.set(grp, prev + 1);
-        targets.push(el);
+        rawTargets.push(item);
       }
 
-      window.__uiProbeTargets = targets;
-      return targets.length;
-    }, { ignore: job.ignore, maxElements: job.maxElements || 120 });
-
-    if (candidateCount === 0) return findings;
-
-    await cdp.send('DOM.enable');
-    await cdp.send('CSS.enable');
-    await cdp.send('DOM.getDocument', { depth: 0 });
-
-    const frozenBaseline = await page.evaluate((ignore) => {
-      return window.__uiProbeHelpers.checkLayoutIssues(ignore);
-    }, job.ignore);
-    const baselineLayoutKeys = [
-      ...new Set([...baselineLayout.map((i) => i.key), ...frozenBaseline.map((i) => i.key)]),
-    ];
-
-    for (let i = 0; i < candidateCount; i++) {
-      const prep = await page.evaluate(({ index, ignore }) => {
-        const H = window.__uiProbeHelpers;
-        const target = window.__uiProbeTargets?.[index];
-        if (!target || !target.isConnected || !H.isVisibleElement(target, ignore)) {
-          return { skip: true };
+      const uniqueNodes = [];
+      const nodeToIdx = new Map();
+      const getUniqueIdx = (node) => {
+        let idx = nodeToIdx.get(node);
+        if (idx === undefined) {
+          idx = uniqueNodes.length;
+          uniqueNodes.push(node);
+          nodeToIdx.set(node, idx);
         }
+        return idx;
+      };
 
-        const r = target.getBoundingClientRect();
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
-        const visLeft = Math.max(0, r.left);
-        const visTop = Math.max(0, r.top);
-        const visRight = Math.min(vw, r.right);
-        const visBottom = Math.min(vh, r.bottom);
-        const cx = (visLeft + visRight) / 2;
-        const cy = (visTop + visBottom) / 2;
-        const cs = getComputedStyle(target);
-        const pointerActive = cs.pointerEvents !== 'none';
-        const hitEl = pointerActive ? document.elementFromPoint(cx, cy) : null;
-        const beforeHit = Boolean(hitEl && (target === hitEl || target.contains(hitEl) || hitEl.contains(target)));
+      const targets = [];
+      const targetMeta = [];
+      const prepped = [];
+      const restDocScroll = {
+        dsw: document.documentElement.scrollWidth,
+        dsh: document.documentElement.scrollHeight,
+        bsw: document.body.scrollWidth,
+        bsh: document.body.scrollHeight,
+      };
+      window.__uiProbeGlobalPool = globalPool;
+      window.__uiProbeVisibleSet = visibleSet;
+      window.__uiProbeDocScroll = restDocScroll;
 
-        // Sample up to 200 visible non-descendant, non-ancestor elements, prioritizing direct & nearby siblings first
-        const others = [];
-        const otherSet = new Set();
-        const addOther = (el) => {
-          if (!el || others.length >= 200 || otherSet.has(el)) return;
-          if (el === target || target.contains(el) || el.contains(target)) return;
-          if (!H.isVisibleElement(el, ignore)) return;
-          otherSet.add(el);
-          const ocs = getComputedStyle(el);
-          const or = el.getBoundingClientRect();
-          others.push({
-            el,
-            selector: H.describeSelector(el),
-            left: or.left,
-            top: or.top,
-            width: or.width,
-            height: or.height,
-            position: ocs.position,
-          });
-        };
-
-        for (const base of [target.parentElement, target.parentElement?.parentElement, target.parentElement?.parentElement?.parentElement]) {
-          if (!base || !base.children) continue;
-          for (const sib of base.children) addOther(sib);
-        }
-
-        const all = document.body ? document.body.querySelectorAll('*') : [];
-        for (const el of all) {
-          if (others.length >= 200) break;
-          addOther(el);
-        }
-        window.__uiProbeBeforeOthers = others;
-
-        // Collect ancestor elements up to document.body
+      for (const item of rawTargets) {
+        const t = item.el;
         const chainNodes = [];
-        let cur = target;
+        let cur = t;
         let depth = 0;
         while (cur && cur !== document.documentElement && depth < 48) {
           chainNodes.push(cur);
           cur = cur.parentElement;
           depth++;
         }
-        window.__uiProbeChain = chainNodes;
 
-        const disabled = Boolean(target.disabled || target.getAttribute('aria-disabled') === 'true');
-        const focusable = target.matches('a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])');
+        const disabled = Boolean(t.disabled || t.getAttribute('aria-disabled') === 'true');
+        const focusable = t.matches('a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])');
 
-        return {
-          skip: false,
-          selector: H.describeSelector(target),
-          beforeRect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
-          cx,
-          cy,
-          beforeHit,
-          chainLen: chainNodes.length,
-          disabled,
-          focusable,
-        };
-      }, { index: i, ignore: job.ignore });
+        const hoverNodes = !cssomComplete || hoverAll
+          ? chainNodes
+          : (hoverSel ? chainNodes.filter((n) => n.matches(hoverSel)) : []);
+        const activeNodes = disabled
+          ? []
+          : (!cssomComplete || activeAll
+              ? chainNodes
+              : (activeSel ? chainNodes.filter((n) => n.matches(activeSel)) : []));
 
-      if (prep.skip || !prep.chainLen) continue;
+        const needsHover = hoverNodes.length > 0;
+        const needsActive = !disabled && activeNodes.length > 0;
+        const needsFocus = Boolean(
+          !disabled &&
+            focusable &&
+            (!cssomComplete || focusAll || (focusSel && chainNodes.some((n) => n.matches(focusSel))))
+        );
 
-      const chainExprs = Array.from({ length: prep.chainLen }, (_, idx) => `window.__uiProbeChain[${idx}]`);
-      const alignedNodeIds = await getNodeIdsForExpressions(cdp, chainExprs);
-      const targetNodeId = alignedNodeIds[0];
-      if (!targetNodeId) continue;
+        if (!needsHover && !needsActive && !needsFocus) continue;
 
-      const validChainIds = alignedNodeIds.filter(Boolean);
-      const statesToTest = [
-        { label: ':hover', pseudo: ['hover'], nodeIds: validChainIds },
-      ];
-      if (!prep.disabled) {
-        statesToTest.push({ label: ':hover:active', pseudo: ['hover', 'active'], nodeIds: validChainIds });
-        if (prep.focusable) {
-          statesToTest.push({ label: ':focus-visible', pseudo: ['focus-visible'], nodeIds: [targetNodeId] });
+        const hoverChainIndices = hoverNodes.map(getUniqueIdx);
+        const activeUnionSet = new Set(hoverChainIndices);
+        for (const n of activeNodes) activeUnionSet.add(getUniqueIdx(n));
+        const activeUnionIndices = needsActive ? [...activeUnionSet] : [];
+        const targetUniqueIdx = needsFocus ? getUniqueIdx(t) : null;
+
+        let scopeRoot = null;
+        if (t.matches(COMPONENT_SEL)) {
+          scopeRoot = t;
+        } else {
+          let walk = t.parentElement;
+          for (let d = 0; d < 6 && walk && walk !== document.body && walk !== document.documentElement; d++) {
+            if (walk.matches(COMPONENT_SEL)) {
+              scopeRoot = walk;
+              break;
+            }
+            walk = walk.parentElement;
+          }
+          if (!scopeRoot) {
+            const p = t.parentElement;
+            if (p && p !== document.body && p !== document.documentElement && p.childElementCount <= 32) {
+              scopeRoot = p;
+            } else if (p === document.body && document.body.childElementCount <= 32) {
+              scopeRoot = document.body;
+            } else {
+              scopeRoot = t;
+            }
+          }
         }
-      }
 
-      for (const st of statesToTest) {
-        const forcedIds = [];
-        try {
-          for (const nid of st.nodeIds) {
-            await cdp.send('CSS.forcePseudoState', { nodeId: nid, forcedPseudoClasses: st.pseudo });
-            forcedIds.push(nid);
+        if (precomputePrep) {
+          const r = item.rect;
+          const cx = (Math.max(0, r.left) + Math.min(vw, r.right)) / 2;
+          const cy = (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2;
+          const hitEl = item.pointerActive ? document.elementFromPoint(cx, cy) : null;
+          const beforeHit = Boolean(hitEl && (t === hitEl || t.contains(hitEl) || hitEl.contains(t)));
+
+          const chainNodeSet = new Set(chainNodes);
+          const localSiblings = [];
+          const localSet = new Set();
+          const addLocal = (el) => {
+            if (!el || localSiblings.length >= 48 || localSet.has(el)) return;
+            if (!el.isConnected || el === t || chainNodeSet.has(el) || t.contains(el)) return;
+            if (!visibleSet.has(el)) return;
+            const or = el.getBoundingClientRect();
+            if (or.width < 2 || or.height < 2) return;
+            localSet.add(el);
+            localSiblings.push({ el, left: or.left, top: or.top, width: or.width, height: or.height });
+          };
+
+          for (const base of [t.parentElement, t.parentElement?.parentElement, t.parentElement?.parentElement?.parentElement]) {
+            if (!base || !base.children) continue;
+            for (const sib of base.children) addLocal(sib);
+          }
+          for (const anc of hoverNodes) {
+            if (localSiblings.length >= 48) break;
+            const ap = anc.parentElement;
+            if (!ap || !ap.children) continue;
+            for (const sib of ap.children) addLocal(sib);
           }
 
-          const check = await page.evaluate(({ index, prepData, baselineKeys, ignore, pseudoLabel }) => {
+          prepped.push({
+            beforeRect: r,
+            cx,
+            cy,
+            beforeHit,
+            scopeRoot,
+            localSiblings,
+            localSet,
+            chainNodeSet,
+            beforeTargetScroll: { sw: t.scrollWidth, sh: t.scrollHeight },
+            beforeDocScroll: restDocScroll,
+            beforeChainDims: chainNodes.map((node) => ({
+              el: node,
+              sw: node.scrollWidth,
+              sh: node.scrollHeight,
+              cw: node.clientWidth,
+              ch: node.clientHeight,
+            })),
+          });
+        }
+
+        targets.push(t);
+        targetMeta.push({
+          selector: H.describeSelector(t),
+          disabled,
+          focusable,
+          needsHover,
+          needsActive,
+          needsFocus,
+          hoverChainIndices,
+          activeUnionIndices,
+          targetUniqueIdx,
+          chainFullNodes: !precomputePrep ? chainNodes.map(getUniqueIdx) : null,
+        });
+      }
+
+      window.__uiProbeTargets = targets;
+      window.__uiProbeUniqueNodes = uniqueNodes;
+      if (precomputePrep) {
+        window.__uiProbePrepped = prepped;
+      }
+
+      return {
+        targets: targetMeta,
+        uniqueCount: uniqueNodes.length,
+        globalPoolCount: globalPool.length,
+      };
+    }, {
+      ignore: job.ignore,
+      maxElements: job.maxElements || 120,
+      baselineKeys: baselineLayout.map((i) => i.key),
+      precomputePrep: job.clock === 'virtual',
+    });
+
+    if (setupAndDiscovery.targets.length === 0) return findings;
+
+    await cdp.send('DOM.enable');
+    await cdp.send('CSS.enable');
+    await cdp.send('DOM.getDocument', { depth: 0 });
+
+    const uniqueNodeIds = await resolveObjectArrayNodeIds(
+      cdp,
+      'window.__uiProbeUniqueNodes',
+      setupAndDiscovery.uniqueCount,
+      'ui-probe-l1'
+    );
+
+    const activeForced = new Map(); // nodeId -> comma-joined pseudo key
+    const setForcedMap = async (desiredMap) => {
+      const ops = [];
+      for (const [nid] of activeForced) {
+        if (!desiredMap.has(nid)) {
+          ops.push([nid, []]);
+        }
+      }
+      for (const [nid, pseudoArr] of desiredMap) {
+        const nextKey = pseudoArr.join(',');
+        if (activeForced.get(nid) !== nextKey) {
+          ops.push([nid, pseudoArr]);
+        }
+      }
+      if (!ops.length) return;
+      for (const [nid, pseudoArr] of ops) {
+        if (pseudoArr.length) activeForced.set(nid, pseudoArr.join(','));
+        else activeForced.delete(nid);
+      }
+      await Promise.all(
+        ops.map(([nodeId, forcedPseudoClasses]) =>
+          cdp.send('CSS.forcePseudoState', { nodeId, forcedPseudoClasses }).catch(() => {})
+        )
+      );
+    };
+
+    try {
+      const isVirtual = job.clock === 'virtual';
+
+      for (let i = 0; i < setupAndDiscovery.targets.length; i++) {
+        const meta = setupAndDiscovery.targets[i];
+        let prepOk = true;
+
+        if (!isVirtual) {
+          await setForcedMap(new Map());
+          const livePrep = await page.evaluate(({ index, ignore, hoverNodeIndices }) => {
             const H = window.__uiProbeHelpers;
             const target = window.__uiProbeTargets?.[index];
-            if (!target || !target.isConnected) return { detached: true };
+            if (!target || !target.isConnected || !H.isVisibleElement(target, ignore)) {
+              return { skip: true };
+            }
+
+            const r = target.getBoundingClientRect();
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            const cx = (Math.max(0, r.left) + Math.min(vw, r.right)) / 2;
+            const cy = (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2;
+            const cs = getComputedStyle(target);
+            const hitEl = cs.pointerEvents !== 'none' ? document.elementFromPoint(cx, cy) : null;
+            const beforeHit = Boolean(hitEl && (target === hitEl || target.contains(hitEl) || hitEl.contains(target)));
+
+            const chainNodes = [];
+            let cur = target;
+            let depth = 0;
+            while (cur && cur !== document.documentElement && depth < 48) {
+              chainNodes.push(cur);
+              cur = cur.parentElement;
+              depth++;
+            }
+            const chainNodeSet = new Set(chainNodes);
+            const visibleSet = window.__uiProbeVisibleSet;
+            const localSiblings = [];
+            const localSet = new Set();
+            const addLocal = (el) => {
+              if (!el || localSiblings.length >= 48 || localSet.has(el)) return;
+              if (!el.isConnected || el === target || chainNodeSet.has(el) || target.contains(el)) return;
+              if (visibleSet && !visibleSet.has(el)) return;
+              if (!visibleSet && !H.isVisibleElement(el, ignore)) return;
+              const or = el.getBoundingClientRect();
+              if (or.width < 2 || or.height < 2) return;
+              localSet.add(el);
+              localSiblings.push({ el, left: or.left, top: or.top, width: or.width, height: or.height });
+            };
+
+            for (const base of [target.parentElement, target.parentElement?.parentElement, target.parentElement?.parentElement?.parentElement]) {
+              if (!base || !base.children) continue;
+              for (const sib of base.children) addLocal(sib);
+            }
+            const uniq = window.__uiProbeUniqueNodes || [];
+            for (const uIdx of hoverNodeIndices) {
+              if (localSiblings.length >= 48) break;
+              const ap = uniq[uIdx]?.parentElement;
+              if (!ap || !ap.children) continue;
+              for (const sib of ap.children) addLocal(sib);
+            }
+
+            const COMPONENT_SEL = 'li, [class*="card"], [class*="row"], [class*="item"]';
+            let scopeRoot = null;
+            if (target.matches(COMPONENT_SEL)) {
+              scopeRoot = target;
+            } else {
+              let walk = target.parentElement;
+              for (let d = 0; d < 6 && walk && walk !== document.body && walk !== document.documentElement; d++) {
+                if (walk.matches(COMPONENT_SEL)) {
+                  scopeRoot = walk;
+                  break;
+                }
+                walk = walk.parentElement;
+              }
+              if (!scopeRoot) {
+                const p = target.parentElement;
+                if (p && p !== document.body && p !== document.documentElement && p.childElementCount <= 32) {
+                  scopeRoot = p;
+                } else if (p === document.body && document.body.childElementCount <= 32) {
+                  scopeRoot = document.body;
+                } else {
+                  scopeRoot = target;
+                }
+              }
+            }
+
+            window.__uiProbePrep = {
+              beforeRect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
+              cx,
+              cy,
+              beforeHit,
+              scopeRoot,
+              localSiblings,
+              localSet,
+              chainNodeSet,
+              beforeTargetScroll: { sw: target.scrollWidth, sh: target.scrollHeight },
+              beforeDocScroll: {
+                dsw: document.documentElement.scrollWidth,
+                dsh: document.documentElement.scrollHeight,
+                bsw: document.body.scrollWidth,
+                bsh: document.body.scrollHeight,
+              },
+              beforeChainDims: chainNodes.map((node) => ({
+                el: node,
+                sw: node.scrollWidth,
+                sh: node.scrollHeight,
+                cw: node.clientWidth,
+                ch: node.clientHeight,
+              })),
+            };
+            return { skip: false };
+          }, {
+            index: i,
+            ignore: job.ignore,
+            hoverNodeIndices: meta.hoverChainIndices,
+          });
+          if (livePrep.skip) prepOk = false;
+        }
+
+        if (!prepOk) continue;
+
+        const evaluateCheck = (pseudoLabel) =>
+          page.evaluate(({ index, ignoreFallback, label, isVirtualMode }) => {
+            const H = window.__uiProbeHelpers;
+            const target = window.__uiProbeTargets?.[index];
+            const prepData = isVirtualMode ? window.__uiProbePrepped?.[index] : window.__uiProbePrep;
+            if (!target || !target.isConnected || !prepData) return { detached: true };
 
             // Force synchronous layout recalculation
             void document.body.offsetHeight;
@@ -234,18 +802,18 @@ export async function runLayer1(page, cdp, job) {
             const br = prepData.beforeRect;
 
             const retracted = [];
-            if (pseudoLabel === ':hover') {
+            if (label === ':hover') {
               if (ar.left - br.left >= 2) retracted.push(`left +${(ar.left - br.left).toFixed(1)}px`);
               if (br.right - ar.right >= 2) retracted.push(`right -${(br.right - ar.right).toFixed(1)}px`);
               if (ar.top - br.top >= 2) retracted.push(`top +${(ar.top - br.top).toFixed(1)}px`);
               if (br.bottom - ar.bottom >= 2) retracted.push(`bottom -${(br.bottom - ar.bottom).toFixed(1)}px`);
             }
             const centerEscaped =
-              pseudoLabel === ':hover' &&
+              label === ':hover' &&
               (prepData.cx < ar.left || prepData.cx > ar.right || prepData.cy < ar.top || prepData.cy > ar.bottom);
 
             let occludedBy = null;
-            if (pseudoLabel === ':hover' && prepData.beforeHit && ar.width >= 2 && ar.height >= 2) {
+            if (label === ':hover' && prepData.beforeHit && ar.width >= 2 && ar.height >= 2) {
               const hit = document.elementFromPoint(prepData.cx, prepData.cy);
               if (hit && hit !== target && !target.contains(hit) && !hit.contains(target)) {
                 occludedBy = H.describeSelector(hit);
@@ -253,29 +821,76 @@ export async function runLayer1(page, cdp, job) {
             }
 
             const shifted = [];
-            const beforeOthers = window.__uiProbeBeforeOthers || [];
-            for (const item of beforeOthers) {
-              if (!item.el.isConnected) continue;
-              const nr = item.el.getBoundingClientRect();
+            const checkShiftList = (list, filterOutLocalAndAncestors) => {
+              for (const item of list) {
+                if (!item.el.isConnected) continue;
+                if (filterOutLocalAndAncestors) {
+                  if (item.el === target || prepData.chainNodeSet.has(item.el) || prepData.localSet.has(item.el) || target.contains(item.el)) {
+                    continue;
+                  }
+                }
+                const nr = item.el.getBoundingClientRect();
+                if (
+                  Math.abs(nr.left - item.left) >= 1.5 ||
+                  Math.abs(nr.top - item.top) >= 1.5 ||
+                  Math.abs(nr.width - item.width) >= 1.5 ||
+                  Math.abs(nr.height - item.height) >= 1.5
+                ) {
+                  shifted.push({
+                    selector: H.describeSelector(item.el),
+                    dx: Number((nr.left - item.left).toFixed(1)),
+                    dy: Number((nr.top - item.top).toFixed(1)),
+                    dw: Number((nr.width - item.width).toFixed(1)),
+                    dh: Number((nr.height - item.height).toFixed(1)),
+                  });
+                  if (shifted.length >= 3) return;
+                }
+              }
+            };
+
+            checkShiftList(prepData.localSiblings, false);
+
+            const targetRectChanged =
+              Math.abs(ar.left - br.left) >= 0.5 ||
+              Math.abs(ar.top - br.top) >= 0.5 ||
+              Math.abs(ar.right - br.right) >= 0.5 ||
+              Math.abs(ar.bottom - br.bottom) >= 0.5;
+            const targetScrollChanged =
+              target.scrollWidth !== prepData.beforeTargetScroll.sw ||
+              target.scrollHeight !== prepData.beforeTargetScroll.sh;
+            const docScrollChanged =
+              document.documentElement.scrollWidth !== prepData.beforeDocScroll.dsw ||
+              document.documentElement.scrollHeight !== prepData.beforeDocScroll.dsh ||
+              document.body.scrollWidth !== prepData.beforeDocScroll.bsw ||
+              document.body.scrollHeight !== prepData.beforeDocScroll.bsh;
+            let chainDimsChanged = false;
+            for (const c of prepData.beforeChainDims) {
               if (
-                Math.abs(nr.left - item.left) >= 1.5 ||
-                Math.abs(nr.top - item.top) >= 1.5 ||
-                Math.abs(nr.width - item.width) >= 1.5 ||
-                Math.abs(nr.height - item.height) >= 1.5
+                !c.el.isConnected ||
+                c.el.scrollWidth !== c.sw ||
+                c.el.scrollHeight !== c.sh ||
+                c.el.clientWidth !== c.cw ||
+                c.el.clientHeight !== c.ch
               ) {
-                shifted.push({
-                  selector: item.selector,
-                  dx: Number((nr.left - item.left).toFixed(1)),
-                  dy: Number((nr.top - item.top).toFixed(1)),
-                  dw: Number((nr.width - item.width).toFixed(1)),
-                  dh: Number((nr.height - item.height).toFixed(1)),
-                });
-                if (shifted.length >= 3) break;
+                chainDimsChanged = true;
+                break;
               }
             }
 
-            const currentLayout = H.checkLayoutIssues(ignore);
-            const newLayout = currentLayout.filter((iss) => !baselineKeys.includes(iss.key));
+            if (shifted.length === 0 && (targetRectChanged || targetScrollChanged || docScrollChanged || chainDimsChanged)) {
+              checkShiftList(window.__uiProbeGlobalPool || [], true);
+            }
+
+            const ignoreArg = window.__uiProbeIgnore !== undefined ? window.__uiProbeIgnore : ignoreFallback;
+            const scanRoot =
+              !targetRectChanged && !targetScrollChanged && shifted.length === 0 && !docScrollChanged && !chainDimsChanged
+                ? prepData.scopeRoot
+                : document.body;
+            const currentLayout = H.checkLayoutIssues(ignoreArg, scanRoot);
+            const baselineSet = window.__uiProbeBaselineKeys;
+            const newLayout = baselineSet
+              ? currentLayout.filter((iss) => !baselineSet.has(iss.key))
+              : currentLayout;
 
             return {
               detached: false,
@@ -285,24 +900,19 @@ export async function runLayer1(page, cdp, job) {
               shifted,
               newLayout,
             };
-          }, {
-            index: i,
-            prepData: prep,
-            baselineKeys: baselineLayoutKeys,
-            ignore: job.ignore,
-            pseudoLabel: st.label,
-          });
+          }, { index: i, ignoreFallback: job.ignore, label: pseudoLabel, isVirtualMode: isVirtual });
 
-          if (check.detached) continue;
+        const recordCheckFindings = (pseudoLabel, check) => {
+          if (check.detached) return;
 
           if (check.retracted.length || check.centerEscaped) {
             pushFinding({
               layer: 1,
               rule: 'hover-pointer-escape',
               severity: 'error',
-              pseudo: st.label,
-              selector: prep.selector,
-              message: `${prep.selector} shrinks or shifts away on :hover (${check.retracted.join(', ') || 'center escaped'}), which can cause edge hover oscillation`,
+              pseudo: pseudoLabel,
+              selector: meta.selector,
+              message: `${meta.selector} shrinks or shifts away on :hover (${check.retracted.join(', ') || 'center escaped'}), which can cause edge hover oscillation`,
               evidence: { retracted: check.retracted, centerEscaped: check.centerEscaped },
               hint: 'Avoid directional translate/margin/size shrinkage on :hover; keep hit bounds stationary or expand symmetrically.',
             });
@@ -312,10 +922,10 @@ export async function runLayer1(page, cdp, job) {
             pushFinding({
               layer: 1,
               rule: 'sibling-layout-shift',
-              severity: st.label === ':hover' ? 'error' : 'warning',
-              pseudo: st.label,
-              selector: prep.selector,
-              message: `Applying ${st.label} on ${prep.selector} shifted ${check.shifted.length} sibling/neighbor element(s) (first: ${check.shifted[0].selector})`,
+              severity: pseudoLabel === ':hover' ? 'error' : 'warning',
+              pseudo: pseudoLabel,
+              selector: meta.selector,
+              message: `Applying ${pseudoLabel} on ${meta.selector} shifted ${check.shifted.length} sibling/neighbor element(s) (first: ${check.shifted[0].selector})`,
               evidence: { shifted: check.shifted },
               hint: 'Avoid changing border width, padding, margin, font-weight, or dimensions on hover/active; reserve transparent border space or use outline/box-shadow/transform.',
             });
@@ -327,9 +937,9 @@ export async function runLayer1(page, cdp, job) {
                 layer: 1,
                 rule: 'hover-layout-overflow',
                 severity: 'error',
-                pseudo: st.label,
+                pseudo: pseudoLabel,
                 selector: nl.selector,
-                message: `Applying ${st.label} on ${prep.selector} caused layout overflow: ${nl.message}`,
+                message: `Applying ${pseudoLabel} on ${meta.selector} caused layout overflow: ${nl.message}`,
                 hint: 'Contain hover growth within the viewport/parent or use transform with margin clearance.',
               });
             }
@@ -340,25 +950,70 @@ export async function runLayer1(page, cdp, job) {
               layer: 1,
               rule: 'hover-hit-occluded',
               severity: 'warning',
-              pseudo: st.label,
-              selector: prep.selector,
-              message: `Center point of ${prep.selector} becomes occluded by ${check.occludedBy} during :hover`,
+              pseudo: pseudoLabel,
+              selector: meta.selector,
+              message: `Center point of ${meta.selector} becomes occluded by ${check.occludedBy} during :hover`,
               hint: 'Ensure hover-revealed overlays do not cover the trigger hit area, or use pointer-events: none.',
             });
           }
-        } finally {
-          for (const nid of forcedIds) {
-            await cdp.send('CSS.forcePseudoState', { nodeId: nid, forcedPseudoClasses: [] }).catch(() => {});
+        };
+
+        let targetDetached = false;
+        if (meta.needsHover) {
+          const desired = new Map();
+          for (const uIdx of meta.hoverChainIndices) {
+            const nid = uniqueNodeIds[uIdx];
+            if (nid) desired.set(nid, ['hover']);
+          }
+          if (desired.size) {
+            await setForcedMap(desired);
+            const hoverCheck = await evaluateCheck(':hover');
+            recordCheckFindings(':hover', hoverCheck);
+            targetDetached = Boolean(hoverCheck.detached);
+          }
+        }
+
+        if (!targetDetached && meta.needsActive) {
+          const desired = new Map();
+          for (const uIdx of meta.activeUnionIndices) {
+            const nid = uniqueNodeIds[uIdx];
+            if (nid) desired.set(nid, ['hover', 'active']);
+          }
+          if (desired.size) {
+            await setForcedMap(desired);
+            const activeCheck = await evaluateCheck(':hover:active');
+            recordCheckFindings(':hover:active', activeCheck);
+            targetDetached = Boolean(activeCheck.detached);
+          }
+        }
+
+        if (!targetDetached && meta.needsFocus && meta.targetUniqueIdx !== null) {
+          const targetNid = uniqueNodeIds[meta.targetUniqueIdx];
+          if (targetNid) {
+            await setForcedMap(new Map([[targetNid, ['focus-visible']]]));
+            const focusCheck = await evaluateCheck(':focus-visible');
+            recordCheckFindings(':focus-visible', focusCheck);
           }
         }
       }
+    } finally {
+      await setForcedMap(new Map()).catch(() => {});
     }
   } finally {
     await page.evaluate(() => {
       document.getElementById('__ui_probe_no_transition')?.remove();
       delete window.__uiProbeTargets;
       delete window.__uiProbeBeforeOthers;
-      delete window.__uiProbeChain;
+      delete window.__uiProbeVisiblePool;
+      delete window.__uiProbeVisibleSet;
+      delete window.__uiProbeGlobalPool;
+      delete window.__uiProbeUniqueNodes;
+      delete window.__uiProbePrepped;
+      delete window.__uiProbeDocScroll;
+      delete window.__uiProbeFallbackChain;
+      delete window.__uiProbePrep;
+      delete window.__uiProbeBaselineKeys;
+      delete window.__uiProbeIgnore;
     }).catch(() => {});
   }
 

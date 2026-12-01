@@ -11,6 +11,9 @@ export async function runLayer0(page, job) {
   await page.evaluate((ignoreSelectors) => {
     const H = window.__uiProbeHelpers;
     const interactiveSel = H.INTERACTIVE_SELECTOR;
+    const combinedIgnore = H.compileIgnoreSelector(ignoreSelectors);
+    const matchesIgnore = (el) =>
+      Boolean((el.id && el.id.startsWith('__ui_probe')) || (combinedIgnore && el.matches(combinedIgnore)));
 
     function normText(el) {
       return (el.textContent || '')
@@ -20,67 +23,72 @@ export async function runLayer0(page, job) {
         .slice(0, 120);
     }
 
-    const animatedNodes = new WeakSet();
-    const pointerNodes = new WeakSet();
-
-    function isAnimatedComputed(node) {
-      const cs = getComputedStyle(node);
-      return Boolean(cs.animationName && cs.animationName !== 'none' && cs.animationPlayState !== 'paused');
-    }
+    const trackedNodes = new WeakSet();
 
     function recordTrackedSubtree(root) {
-      if (!root || root.nodeType !== 1 || !root.isConnected || H.isIgnored(root, ignoreSelectors)) return;
-      if (isAnimatedComputed(root)) animatedNodes.add(root);
-      if (H.isClickablePointer(root)) pointerNodes.add(root);
-      for (const child of root.querySelectorAll('*')) {
-        if (H.isIgnored(child, ignoreSelectors)) continue;
-        if (isAnimatedComputed(child)) animatedNodes.add(child);
-        if (H.isClickablePointer(child)) pointerNodes.add(child);
+      if (!root || root.nodeType !== 1 || !root.isConnected || matchesIgnore(root)) return;
+      const p = root.parentElement;
+      const startParentCursor =
+        p && p !== document.body && p !== document.documentElement ? getComputedStyle(p).cursor : 'auto';
+
+      function visit(el, parentCursor) {
+        if (matchesIgnore(el)) return;
+        const cs = getComputedStyle(el);
+        const isAnimated = Boolean(
+          cs.animationName && cs.animationName !== 'none' && cs.animationPlayState !== 'paused'
+        );
+        const isPointer =
+          el !== document.body &&
+          el !== document.documentElement &&
+          cs.cursor === 'pointer' &&
+          parentCursor !== 'pointer';
+        if (isAnimated || isPointer) {
+          trackedNodes.add(el);
+        }
+        const nextCursor = el === document.body || el === document.documentElement ? 'auto' : cs.cursor;
+        for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+          visit(c, nextCursor);
+        }
       }
+
+      visit(root, startParentCursor);
     }
 
-    function hasTrackedInSet(el, weakSet, liveCheck) {
-      if (el.isConnected) {
-        if (liveCheck(el)) {
-          weakSet.add(el);
-          return true;
-        }
-        for (const child of el.querySelectorAll('*')) {
-          if (H.isIgnored(child, ignoreSelectors)) continue;
-          if (liveCheck(child)) {
-            weakSet.add(child);
-            return true;
-          }
-        }
-        return false;
-      }
-      if (weakSet.has(el)) return true;
-      for (const child of el.querySelectorAll('*')) {
-        if (H.isIgnored(child, ignoreSelectors)) continue;
-        if (weakSet.has(child)) return true;
+    function hasTracked(el) {
+      if (trackedNodes.has(el)) return true;
+      for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+        if (!matchesIgnore(c) && hasTracked(c)) return true;
       }
       return false;
     }
 
     function isFlagWorthy(el) {
-      if (!el || el.nodeType !== 1) return false;
-      if (H.isIgnored(el, ignoreSelectors)) return false;
+      if (!el || el.nodeType !== 1 || matchesIgnore(el)) return false;
       if (el.matches(interactiveSel)) return true;
-      for (const child of el.querySelectorAll(interactiveSel)) {
-        if (!H.isIgnored(child, ignoreSelectors)) return true;
+      if (!combinedIgnore) {
+        if (el.querySelector(interactiveSel) !== null) return true;
+      } else {
+        for (const child of el.querySelectorAll(interactiveSel)) {
+          if (!H.isIgnored(child, ignoreSelectors)) return true;
+        }
       }
-      if (hasTrackedInSet(el, animatedNodes, isAnimatedComputed)) return true;
-      if (hasTrackedInSet(el, pointerNodes, H.isClickablePointer)) return true;
-      return false;
+      return hasTracked(el);
     }
 
+    const EXPLICIT_KEY_ATTRS = ['data-sid', 'data-id', 'data-key', 'data-testid', 'id'];
+    const EXPLICIT_KEY_SELECTOR = '[data-sid],[data-id],[data-key],[data-testid],[id]';
+
     function extractExplicitKey(el) {
-      const attrs = ['data-sid', 'data-id', 'data-key', 'data-testid', 'id'];
-      for (const attr of attrs) {
+      for (const attr of EXPLICIT_KEY_ATTRS) {
         const v = el.getAttribute(attr);
         if (v) return `${attr}=${v}`;
       }
-      for (const attr of attrs) {
+      if (!el.firstElementChild) return null;
+      const firstAny = el.querySelector(EXPLICIT_KEY_SELECTOR);
+      if (!firstAny) return null;
+      const fastSid = firstAny.getAttribute('data-sid');
+      if (fastSid) return `child:data-sid=${fastSid}`;
+      for (const attr of EXPLICIT_KEY_ATTRS) {
         const child = el.querySelector(`[${attr}]`);
         if (child) {
           const v = child.getAttribute(attr);
@@ -116,14 +124,60 @@ export async function runLayer0(page, job) {
       };
     }
 
-    const removedPool = new Map(); // parentElement -> Array<{ ...sig, removedAt }>
+    const removedPool = new Map(); // parentElement -> { byKey: Map, byTagCls: Map }
     const events = [];
+    let lastPruneAt = 0;
+
+    function pushToQueue(bucketMap, key, entry) {
+      let q = bucketMap.get(key);
+      if (!q) {
+        q = { list: [], head: 0 };
+        bucketMap.set(key, q);
+      }
+      q.list.push(entry);
+    }
+
+    function popFromQueue(bucketMap, key, now) {
+      const q = bucketMap.get(key);
+      if (!q) return null;
+      const { list } = q;
+      while (q.head < list.length) {
+        const item = list[q.head++];
+        if (!item.used && now - item.removedAt <= 300) {
+          item.used = true;
+          if (q.head >= list.length) bucketMap.delete(key);
+          return item;
+        }
+      }
+      bucketMap.delete(key);
+      return null;
+    }
+
+    function pruneQueueMap(bucketMap, now) {
+      for (const [key, q] of bucketMap) {
+        while (q.head < q.list.length) {
+          const item = q.list[q.head];
+          if (!item.used && now - item.removedAt <= 300) break;
+          q.head += 1;
+        }
+        if (q.head >= q.list.length) {
+          bucketMap.delete(key);
+        } else if (q.head > 64) {
+          q.list = q.list.slice(q.head);
+          q.head = 0;
+        }
+      }
+    }
 
     function prunePool(now) {
-      for (const [parent, arr] of removedPool) {
-        const kept = arr.filter((item) => now - item.removedAt <= 300);
-        if (kept.length) removedPool.set(parent, kept);
-        else removedPool.delete(parent);
+      if (now - lastPruneAt < 300) return;
+      lastPruneAt = now;
+      for (const [parent, bucket] of removedPool) {
+        pruneQueueMap(bucket.byKey, now);
+        pruneQueueMap(bucket.byTagCls, now);
+        if (bucket.byKey.size === 0 && bucket.byTagCls.size === 0) {
+          removedPool.delete(parent);
+        }
       }
     }
 
@@ -132,22 +186,30 @@ export async function runLayer0(page, job) {
       prunePool(now);
 
       for (const rec of records) {
-        if (rec.type !== 'childList') continue;
+        if (rec.type !== 'childList' || !rec.removedNodes.length) continue;
         const parent = rec.target;
-        if (!parent || parent.nodeType !== 1 || H.isIgnored(parent, ignoreSelectors)) continue;
+        if (!parent || parent.nodeType !== 1 || matchesIgnore(parent)) continue;
 
+        let bucket = removedPool.get(parent);
         for (const node of rec.removedNodes) {
           if (node.nodeType !== 1 || !isFlagWorthy(node)) continue;
           const sig = getSignature(node);
-          if (!removedPool.has(parent)) removedPool.set(parent, []);
-          removedPool.get(parent).push({ ...sig, removedAt: now });
+          const entry = { ...sig, removedAt: now, used: false };
+          if (!bucket) {
+            bucket = { byKey: new Map(), byTagCls: new Map() };
+            removedPool.set(parent, bucket);
+          }
+          pushToQueue(bucket.byKey, sig.key, entry);
+          if (!sig.hasExplicitKey) {
+            pushToQueue(bucket.byTagCls, sig.tagCls, entry);
+          }
         }
       }
 
       for (const rec of records) {
-        if (rec.type !== 'childList') continue;
+        if (rec.type !== 'childList' || !rec.addedNodes.length) continue;
         const parent = rec.target;
-        if (!parent || parent.nodeType !== 1 || H.isIgnored(parent, ignoreSelectors)) continue;
+        if (!parent || parent.nodeType !== 1 || matchesIgnore(parent)) continue;
 
         for (const node of rec.addedNodes) {
           if (node.nodeType === 1 && node.isConnected) {
@@ -155,20 +217,21 @@ export async function runLayer0(page, job) {
           }
         }
 
-        const pool = removedPool.get(parent);
-        if (!pool || !pool.length) continue;
+        const bucket = removedPool.get(parent);
+        if (!bucket || (bucket.byKey.size === 0 && bucket.byTagCls.size === 0)) continue;
 
+        let containerSel = null;
         for (const node of rec.addedNodes) {
           if (node.nodeType !== 1 || !isFlagWorthy(node)) continue;
           const sig = getSignature(node);
-          let matchIdx = pool.findIndex((item) => item.key === sig.key);
-          if (matchIdx < 0 && !sig.hasExplicitKey) {
-            matchIdx = pool.findIndex((item) => !item.hasExplicitKey && item.tagCls === sig.tagCls);
+          let matched = popFromQueue(bucket.byKey, sig.key, now);
+          if (!matched && !sig.hasExplicitKey) {
+            matched = popFromQueue(bucket.byTagCls, sig.tagCls, now);
           }
-          if (matchIdx >= 0) {
-            const matched = pool.splice(matchIdx, 1)[0];
+          if (matched) {
+            if (!containerSel) containerSel = H.describeSelector(parent);
             events.push({
-              container: H.describeSelector(parent),
+              container: containerSel,
               childTagCls: sig.tagCls,
               selector: sig.selector,
               key: sig.key,
@@ -199,7 +262,7 @@ export async function runLayer0(page, job) {
     while (remaining > 0) {
       const chunk = Math.min(stepMs, remaining);
       await page.clock.runFor(chunk);
-      await sleep(35);
+      await sleep(15);
       remaining -= chunk;
     }
   } else {
