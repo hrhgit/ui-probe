@@ -1,11 +1,12 @@
-import { ensureBrowserHelpers } from './helpers.mjs';
+import { ensureBrowserHelpers, settleVirtualTick } from './helpers.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function advancePause(page, job, ms) {
   if (job.clock === 'virtual') {
     await page.clock.runFor(ms);
-    await sleep(12);
+    await settleVirtualTick(page);
+    await sleep(6);
   } else {
     await sleep(ms);
   }
@@ -325,6 +326,7 @@ export async function runLayer2(page, job, priorFindings = []) {
       if (!boundOk) break;
 
       let edgeStats = { connected: false, enter: 0, leave: 0 };
+      let cleanedInQuick = false;
       try {
         const tangentX = pt.edge === 'left' || pt.edge === 'right' ? pt.x : pt.x + 0.5;
         const tangentY = pt.edge === 'top' || pt.edge === 'bottom' ? pt.y : pt.y + 0.5;
@@ -334,21 +336,30 @@ export async function runLayer2(page, job, priorFindings = []) {
 
         const quick = await page.evaluate((br) => {
           const el = window.__uiProbeCurrentEl;
-          if (!el || !el.isConnected) return { disconnected: true };
           const log = window.__uiProbeEdgeLog || { enter: 0, leave: 0 };
-          if (log.enter !== 1 || log.leave !== 0 || !el.matches(':hover')) {
-            return { stationary: false };
+          if (!el || !el.isConnected) {
+            window.__uiProbeEdgeCleanup?.();
+            return { done: true, connected: false, enter: log.enter, leave: log.leave };
           }
-          const r = el.getBoundingClientRect();
-          const moved =
-            Math.abs(r.left - br.left) >= 0.5 ||
-            Math.abs(r.top - br.top) >= 0.5 ||
-            Math.abs(r.right - br.right) >= 0.5 ||
-            Math.abs(r.bottom - br.bottom) >= 0.5;
-          return { stationary: !moved };
-        }, edgeTarget.rect).catch(() => ({ stationary: false }));
+          if (log.enter === 1 && log.leave === 0 && el.matches(':hover')) {
+            const r = el.getBoundingClientRect();
+            const moved =
+              Math.abs(r.left - br.left) >= 0.5 ||
+              Math.abs(r.top - br.top) >= 0.5 ||
+              Math.abs(r.right - br.right) >= 0.5 ||
+              Math.abs(r.bottom - br.bottom) >= 0.5;
+            if (!moved) {
+              window.__uiProbeEdgeCleanup?.();
+              return { done: true, connected: true, enter: 1, leave: 0 };
+            }
+          }
+          return { done: false };
+        }, edgeTarget.rect).catch(() => ({ done: false }));
 
-        if (!quick.disconnected && !quick.stationary) {
+        if (quick.done) {
+          cleanedInQuick = true;
+          edgeStats = { connected: quick.connected, enter: quick.enter, leave: quick.leave };
+        } else {
           // Tangent subpixel nudge triggers Chromium hit-test re-evaluation at the same edge distance
           await page.mouse.move(tangentX, tangentY);
           await advancePause(page, job, 120);
@@ -356,14 +367,16 @@ export async function runLayer2(page, job, priorFindings = []) {
           await advancePause(page, job, 100);
         }
       } finally {
-        edgeStats = await page.evaluate(() => {
-          window.__uiProbeEdgeCleanup?.();
-          const el = window.__uiProbeCurrentEl;
-          return {
-            connected: Boolean(el && el.isConnected),
-            ...(window.__uiProbeEdgeLog || { enter: 0, leave: 0 }),
-          };
-        }).catch(() => ({ connected: false, enter: 0, leave: 0 }));
+        if (!cleanedInQuick) {
+          edgeStats = await page.evaluate(() => {
+            window.__uiProbeEdgeCleanup?.();
+            const el = window.__uiProbeCurrentEl;
+            return {
+              connected: Boolean(el && el.isConnected),
+              ...(window.__uiProbeEdgeLog || { enter: 0, leave: 0 }),
+            };
+          }).catch(() => ({ connected: false, enter: 0, leave: 0 }));
+        }
       }
 
       if (edgeStats.connected && edgeStats.enter + edgeStats.leave >= 3) {
@@ -419,7 +432,7 @@ export async function runLayer2(page, job, priorFindings = []) {
         while (rem > 0) {
           const chunk = Math.min(500, rem);
           await page.clock.runFor(chunk);
-          await sleep(15);
+          await settleVirtualTick(page);
           rem -= chunk;
         }
       } else {
@@ -491,7 +504,7 @@ export async function runLayer2(page, job, priorFindings = []) {
           while (rem > 0) {
             const chunk = Math.min(500, rem);
             await page.clock.runFor(chunk);
-            await sleep(15);
+            await settleVirtualTick(page);
             rem -= chunk;
           }
         } else {

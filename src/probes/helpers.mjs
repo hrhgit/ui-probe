@@ -1,3 +1,43 @@
+const settleSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Flushes microtasks and macrotasks after advancing the virtual clock,
+ * waiting briefly only when in-flight fetch/XHR I/O was triggered.
+ */
+export async function settleVirtualTick(page, { maxWaitMs = 60 } = {}) {
+  const first = await page.evaluate(() => {
+    const seqBefore = window.__UI_PROBE_IO_SEQ__ || 0;
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => {
+        const inFlight = window.__UI_PROBE_INFLIGHT__ || 0;
+        const seqAfter = window.__UI_PROBE_IO_SEQ__ || 0;
+        resolve({ inFlight, ioChanged: seqAfter !== seqBefore });
+      };
+      ch.port2.postMessage(null);
+    });
+  }).catch(() => ({ inFlight: 0, ioChanged: false }));
+
+  if (first.inFlight === 0 && !first.ioChanged) return;
+
+  if (first.inFlight > 0) {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      await settleSleep(8);
+      const active = await page.evaluate(() => window.__UI_PROBE_INFLIGHT__ || 0).catch(() => 0);
+      if (active === 0) break;
+    }
+  }
+
+  await page.evaluate(() => new Promise((resolve) => {
+    const ch1 = new MessageChannel();
+    const ch2 = new MessageChannel();
+    ch1.port1.onmessage = () => ch2.port2.postMessage(null);
+    ch2.port1.onmessage = () => resolve();
+    ch1.port2.postMessage(null);
+  })).catch(() => {});
+}
+
 export const INTERACTIVE_SELECTOR = [
   'a[href]',
   'button',

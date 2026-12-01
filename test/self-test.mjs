@@ -696,3 +696,68 @@ test('scale & regression: ~1500-node SPA catches ancestor tooltip overflow, :hov
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('L0 honors ancestor --ignore selector and catches real fetch() async churn under virtual clock', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-l0-io-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'ignored-ancestor.html'),
+      `<div class="debug-panel"><ul id="dbg"></ul></div>
+       <script>
+         function draw() {
+           document.getElementById('dbg').innerHTML = '<li><button type="button">Log line</button></li>';
+         }
+         draw();
+         setInterval(draw, 500);
+       </script>`
+    );
+
+    const ignorePlan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['ignored-ancestor.html'],
+      opts: { viewports: ['320x200'], layers: [0], dwellMs: 1200, ignore: ['.debug-panel'], screenshots: 'never' },
+    });
+    const ignoreReport = await runSuite(ignorePlan);
+    assert.equal(ignoreReport.ok, true, `Ignored ancestor container should pass, got ${JSON.stringify(ignoreReport.jobs[0].findings)}`);
+    assert.equal(ignoreReport.jobs[0].findings.length, 0);
+
+    fs.writeFileSync(path.join(tmpDir, 'data.json'), JSON.stringify({ items: ['Alpha', 'Beta'] }));
+    fs.writeFileSync(
+      path.join(tmpDir, 'fetch-churn.html'),
+      `<ul id="feed"></ul>
+       <script>
+         let tick = 0;
+         function poll() {
+           tick += 1;
+           fetch('./data.json?t=' + tick)
+             .then((r) => r.json())
+             .then((data) => {
+               document.getElementById('feed').innerHTML = data.items
+                 .map((label, i) => '<li data-id="f-' + i + '"><button type="button">' + label + ' #' + tick + '</button></li>')
+                 .join('');
+             });
+         }
+         poll();
+         setInterval(poll, 500);
+       </script>`
+    );
+
+    const fetchPlan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['fetch-churn.html'],
+      opts: { viewports: ['320x200'], layers: [0], dwellMs: 1500, clock: 'virtual', screenshots: 'never' },
+    });
+    const fetchReport = await runSuite(fetchPlan);
+    const fetchFinding = fetchReport.jobs[0].findings.find((f) => f.rule === 'dom-churn-recreate');
+    assert.ok(
+      fetchFinding,
+      `Expected dom-churn-recreate for async fetch() under virtual clock, got ${JSON.stringify(fetchReport.jobs[0].findings)}`
+    );
+    assert.ok(
+      fetchFinding.evidence.recreatedCount >= 4,
+      `Expected recreatedCount >= 4 across fetch polls, got ${fetchFinding.evidence.recreatedCount}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -66,29 +66,19 @@ export async function runLayer1(page, cdp, job) {
     findings.push(f);
   };
 
-  // Baseline layout check
-  const baselineLayout = await page.evaluate((ignore) => {
-    return window.__uiProbeHelpers.checkLayoutIssues(ignore);
-  }, job.ignore);
-
-  for (const issue of baselineLayout) {
-    pushFinding({
-      layer: 1,
-      rule: 'layout-overflow',
-      severity: 'error',
-      selector: issue.selector,
-      message: issue.message,
-      hint: 'Ensure containers allow shrinking (min-width: 0), scroll cleanly, or mark intentional decorations with data-allow-overflow.',
-    });
-  }
-
   try {
     const setupAndDiscovery = await page.evaluate(({
       ignore,
       maxElements,
-      baselineKeys,
       precomputePrep,
     }) => {
+      const H = window.__uiProbeHelpers;
+      const combinedIgnore = H.compileIgnoreSelector(ignore);
+      window.__uiProbeIgnore = combinedIgnore;
+
+      const baselineLayout = document.body ? H.checkLayoutIssues(combinedIgnore) : [];
+      const hasRunningAnimations = typeof document.getAnimations === 'function' && document.getAnimations().length > 0;
+
       // 1. Disable transitions & CSS animations temporarily so steady-state geometry is measured
       const styleEl = document.createElement('style');
       styleEl.id = '__ui_probe_no_transition';
@@ -96,28 +86,24 @@ export async function runLayer1(page, cdp, job) {
       (document.head || document.documentElement).appendChild(styleEl);
       if (document.body) void document.body.offsetHeight;
 
-      const H = window.__uiProbeHelpers;
-      const combinedIgnore = H.compileIgnoreSelector(ignore);
-      window.__uiProbeIgnore = combinedIgnore;
-
-      const frozenBaseline = document.body ? H.checkLayoutIssues(combinedIgnore) : [];
-      const baselineSet = new Set(baselineKeys);
+      const frozenBaseline = hasRunningAnimations && document.body ? H.checkLayoutIssues(combinedIgnore) : [];
+      const baselineSet = new Set(baselineLayout.map((item) => item.key));
       for (const item of frozenBaseline) baselineSet.add(item.key);
       window.__uiProbeBaselineKeys = baselineSet;
 
       if (!document.body) {
-        return { targets: [], uniqueCount: 0, globalPoolCount: 0 };
+        return { baselineLayout, targets: [], uniqueCount: 0, globalPoolCount: 0 };
       }
 
       const matchesIgnore = (el) =>
         Boolean((el.id && el.id.startsWith('__ui_probe')) || (combinedIgnore && el.matches(combinedIgnore)));
 
       if (matchesIgnore(document.documentElement)) {
-        return { targets: [], uniqueCount: 0, globalPoolCount: 0 };
+        return { baselineLayout, targets: [], uniqueCount: 0, globalPoolCount: 0 };
       }
       const rootCs = getComputedStyle(document.documentElement);
       if (rootCs.display === 'none' || rootCs.visibility === 'hidden' || Number(rootCs.opacity) <= 0.01) {
-        return { targets: [], uniqueCount: 0, globalPoolCount: 0 };
+        return { baselineLayout, targets: [], uniqueCount: 0, globalPoolCount: 0 };
       }
 
       // 2. Analyze CSSOM stylesheets to discover which selectors can actually match :hover / :active / :focus*
@@ -319,10 +305,6 @@ export async function runLayer1(page, cdp, job) {
       function walkSheet(sheet) {
         if (!sheet) return;
         try {
-          if (sheet.href && sheet.rules === null) {
-            cssomComplete = false;
-            return;
-          }
           const rules = sheet.cssRules;
           if (!rules) {
             cssomComplete = false;
@@ -481,6 +463,77 @@ export async function runLayer1(page, cdp, job) {
       window.__uiProbeVisibleSet = visibleSet;
       window.__uiProbeDocScroll = restDocScroll;
 
+      const computeScopeRoot = (t) => {
+        if (t.matches(COMPONENT_SEL)) return t;
+        let walk = t.parentElement;
+        for (let d = 0; d < 6 && walk && walk !== document.body && walk !== document.documentElement; d++) {
+          if (walk.matches(COMPONENT_SEL)) return walk;
+          walk = walk.parentElement;
+        }
+        const p = t.parentElement;
+        if (p && p !== document.body && p !== document.documentElement && p.childElementCount <= 32) {
+          return p;
+        }
+        if (p === document.body && document.body.childElementCount <= 32) {
+          return document.body;
+        }
+        return t;
+      };
+
+      const buildTargetPrep = (t, r, pointerActive, chainNodes, hoverAncestors, scopeRoot, docScroll) => {
+        const cx = (Math.max(0, r.left) + Math.min(vw, r.right)) / 2;
+        const cy = (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2;
+        const hitEl = pointerActive ? document.elementFromPoint(cx, cy) : null;
+        const beforeHit = Boolean(hitEl && (t === hitEl || t.contains(hitEl) || hitEl.contains(t)));
+
+        const chainNodeSet = new Set(chainNodes);
+        const localSiblings = [];
+        const localSet = new Set();
+        const addLocal = (el) => {
+          if (!el || localSiblings.length >= 48 || localSet.has(el)) return;
+          if (!el.isConnected || el === t || chainNodeSet.has(el) || t.contains(el)) return;
+          if (!visibleSet.has(el)) return;
+          const or = el.getBoundingClientRect();
+          if (or.width < 2 || or.height < 2) return;
+          localSet.add(el);
+          localSiblings.push({ el, left: or.left, top: or.top, width: or.width, height: or.height });
+        };
+
+        for (const base of [t.parentElement, t.parentElement?.parentElement, t.parentElement?.parentElement?.parentElement]) {
+          if (!base || !base.children) continue;
+          for (const sib of base.children) addLocal(sib);
+        }
+        for (const anc of hoverAncestors) {
+          if (localSiblings.length >= 48) break;
+          const ap = anc?.parentElement;
+          if (!ap || !ap.children) continue;
+          for (const sib of ap.children) addLocal(sib);
+        }
+
+        return {
+          beforeRect: r,
+          cx,
+          cy,
+          beforeHit,
+          scopeRoot,
+          localSiblings,
+          localSet,
+          chainNodeSet,
+          beforeTargetScroll: { sw: t.scrollWidth, sh: t.scrollHeight },
+          beforeDocScroll: docScroll,
+          beforeChainDims: chainNodes.map((node) => ({
+            el: node,
+            sw: node.scrollWidth,
+            sh: node.scrollHeight,
+            cw: node.clientWidth,
+            ch: node.clientHeight,
+          })),
+        };
+      };
+
+      window.__uiProbeL1ScopeRoot = computeScopeRoot;
+      window.__uiProbeL1BuildPrep = buildTargetPrep;
+
       for (const item of rawTargets) {
         const t = item.el;
         const chainNodes = [];
@@ -519,81 +572,12 @@ export async function runLayer1(page, cdp, job) {
         for (const n of activeNodes) activeUnionSet.add(getUniqueIdx(n));
         const activeUnionIndices = needsActive ? [...activeUnionSet] : [];
         const targetUniqueIdx = needsFocus ? getUniqueIdx(t) : null;
-
-        let scopeRoot = null;
-        if (t.matches(COMPONENT_SEL)) {
-          scopeRoot = t;
-        } else {
-          let walk = t.parentElement;
-          for (let d = 0; d < 6 && walk && walk !== document.body && walk !== document.documentElement; d++) {
-            if (walk.matches(COMPONENT_SEL)) {
-              scopeRoot = walk;
-              break;
-            }
-            walk = walk.parentElement;
-          }
-          if (!scopeRoot) {
-            const p = t.parentElement;
-            if (p && p !== document.body && p !== document.documentElement && p.childElementCount <= 32) {
-              scopeRoot = p;
-            } else if (p === document.body && document.body.childElementCount <= 32) {
-              scopeRoot = document.body;
-            } else {
-              scopeRoot = t;
-            }
-          }
-        }
+        const scopeRoot = computeScopeRoot(t);
 
         if (precomputePrep) {
-          const r = item.rect;
-          const cx = (Math.max(0, r.left) + Math.min(vw, r.right)) / 2;
-          const cy = (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2;
-          const hitEl = item.pointerActive ? document.elementFromPoint(cx, cy) : null;
-          const beforeHit = Boolean(hitEl && (t === hitEl || t.contains(hitEl) || hitEl.contains(t)));
-
-          const chainNodeSet = new Set(chainNodes);
-          const localSiblings = [];
-          const localSet = new Set();
-          const addLocal = (el) => {
-            if (!el || localSiblings.length >= 48 || localSet.has(el)) return;
-            if (!el.isConnected || el === t || chainNodeSet.has(el) || t.contains(el)) return;
-            if (!visibleSet.has(el)) return;
-            const or = el.getBoundingClientRect();
-            if (or.width < 2 || or.height < 2) return;
-            localSet.add(el);
-            localSiblings.push({ el, left: or.left, top: or.top, width: or.width, height: or.height });
-          };
-
-          for (const base of [t.parentElement, t.parentElement?.parentElement, t.parentElement?.parentElement?.parentElement]) {
-            if (!base || !base.children) continue;
-            for (const sib of base.children) addLocal(sib);
-          }
-          for (const anc of hoverNodes) {
-            if (localSiblings.length >= 48) break;
-            const ap = anc.parentElement;
-            if (!ap || !ap.children) continue;
-            for (const sib of ap.children) addLocal(sib);
-          }
-
-          prepped.push({
-            beforeRect: r,
-            cx,
-            cy,
-            beforeHit,
-            scopeRoot,
-            localSiblings,
-            localSet,
-            chainNodeSet,
-            beforeTargetScroll: { sw: t.scrollWidth, sh: t.scrollHeight },
-            beforeDocScroll: restDocScroll,
-            beforeChainDims: chainNodes.map((node) => ({
-              el: node,
-              sw: node.scrollWidth,
-              sh: node.scrollHeight,
-              cw: node.clientWidth,
-              ch: node.clientHeight,
-            })),
-          });
+          prepped.push(
+            buildTargetPrep(t, item.rect, item.pointerActive, chainNodes, hoverNodes, scopeRoot, restDocScroll)
+          );
         }
 
         targets.push(t);
@@ -607,7 +591,6 @@ export async function runLayer1(page, cdp, job) {
           hoverChainIndices,
           activeUnionIndices,
           targetUniqueIdx,
-          chainFullNodes: !precomputePrep ? chainNodes.map(getUniqueIdx) : null,
         });
       }
 
@@ -618,6 +601,7 @@ export async function runLayer1(page, cdp, job) {
       }
 
       return {
+        baselineLayout,
         targets: targetMeta,
         uniqueCount: uniqueNodes.length,
         globalPoolCount: globalPool.length,
@@ -625,9 +609,19 @@ export async function runLayer1(page, cdp, job) {
     }, {
       ignore: job.ignore,
       maxElements: job.maxElements || 120,
-      baselineKeys: baselineLayout.map((i) => i.key),
       precomputePrep: job.clock === 'virtual',
     });
+
+    for (const issue of setupAndDiscovery.baselineLayout || []) {
+      pushFinding({
+        layer: 1,
+        rule: 'layout-overflow',
+        severity: 'error',
+        selector: issue.selector,
+        message: issue.message,
+        hint: 'Ensure containers allow shrinking (min-width: 0), scroll cleanly, or mark intentional decorations with data-allow-overflow.',
+      });
+    }
 
     if (setupAndDiscovery.targets.length === 0) return findings;
 
@@ -685,14 +679,7 @@ export async function runLayer1(page, cdp, job) {
             }
 
             const r = target.getBoundingClientRect();
-            const vw = window.innerWidth;
-            const vh = window.innerHeight;
-            const cx = (Math.max(0, r.left) + Math.min(vw, r.right)) / 2;
-            const cy = (Math.max(0, r.top) + Math.min(vh, r.bottom)) / 2;
             const cs = getComputedStyle(target);
-            const hitEl = cs.pointerEvents !== 'none' ? document.elementFromPoint(cx, cy) : null;
-            const beforeHit = Boolean(hitEl && (target === hitEl || target.contains(hitEl) || hitEl.contains(target)));
-
             const chainNodes = [];
             let cur = target;
             let depth = 0;
@@ -701,82 +688,25 @@ export async function runLayer1(page, cdp, job) {
               cur = cur.parentElement;
               depth++;
             }
-            const chainNodeSet = new Set(chainNodes);
-            const visibleSet = window.__uiProbeVisibleSet;
-            const localSiblings = [];
-            const localSet = new Set();
-            const addLocal = (el) => {
-              if (!el || localSiblings.length >= 48 || localSet.has(el)) return;
-              if (!el.isConnected || el === target || chainNodeSet.has(el) || target.contains(el)) return;
-              if (visibleSet && !visibleSet.has(el)) return;
-              if (!visibleSet && !H.isVisibleElement(el, ignore)) return;
-              const or = el.getBoundingClientRect();
-              if (or.width < 2 || or.height < 2) return;
-              localSet.add(el);
-              localSiblings.push({ el, left: or.left, top: or.top, width: or.width, height: or.height });
-            };
-
-            for (const base of [target.parentElement, target.parentElement?.parentElement, target.parentElement?.parentElement?.parentElement]) {
-              if (!base || !base.children) continue;
-              for (const sib of base.children) addLocal(sib);
-            }
             const uniq = window.__uiProbeUniqueNodes || [];
-            for (const uIdx of hoverNodeIndices) {
-              if (localSiblings.length >= 48) break;
-              const ap = uniq[uIdx]?.parentElement;
-              if (!ap || !ap.children) continue;
-              for (const sib of ap.children) addLocal(sib);
-            }
-
-            const COMPONENT_SEL = 'li, [class*="card"], [class*="row"], [class*="item"]';
-            let scopeRoot = null;
-            if (target.matches(COMPONENT_SEL)) {
-              scopeRoot = target;
-            } else {
-              let walk = target.parentElement;
-              for (let d = 0; d < 6 && walk && walk !== document.body && walk !== document.documentElement; d++) {
-                if (walk.matches(COMPONENT_SEL)) {
-                  scopeRoot = walk;
-                  break;
-                }
-                walk = walk.parentElement;
-              }
-              if (!scopeRoot) {
-                const p = target.parentElement;
-                if (p && p !== document.body && p !== document.documentElement && p.childElementCount <= 32) {
-                  scopeRoot = p;
-                } else if (p === document.body && document.body.childElementCount <= 32) {
-                  scopeRoot = document.body;
-                } else {
-                  scopeRoot = target;
-                }
-              }
-            }
-
-            window.__uiProbePrep = {
-              beforeRect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
-              cx,
-              cy,
-              beforeHit,
-              scopeRoot,
-              localSiblings,
-              localSet,
-              chainNodeSet,
-              beforeTargetScroll: { sw: target.scrollWidth, sh: target.scrollHeight },
-              beforeDocScroll: {
-                dsw: document.documentElement.scrollWidth,
-                dsh: document.documentElement.scrollHeight,
-                bsw: document.body.scrollWidth,
-                bsh: document.body.scrollHeight,
-              },
-              beforeChainDims: chainNodes.map((node) => ({
-                el: node,
-                sw: node.scrollWidth,
-                sh: node.scrollHeight,
-                cw: node.clientWidth,
-                ch: node.clientHeight,
-              })),
+            const hoverAncestors = hoverNodeIndices.map((idx) => uniq[idx]).filter(Boolean);
+            const scopeRoot = window.__uiProbeL1ScopeRoot(target);
+            const liveDocScroll = {
+              dsw: document.documentElement.scrollWidth,
+              dsh: document.documentElement.scrollHeight,
+              bsw: document.body.scrollWidth,
+              bsh: document.body.scrollHeight,
             };
+
+            window.__uiProbePrep = window.__uiProbeL1BuildPrep(
+              target,
+              { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
+              cs.pointerEvents !== 'none',
+              chainNodes,
+              hoverAncestors,
+              scopeRoot,
+              liveDocScroll
+            );
             return { skip: false };
           }, {
             index: i,
@@ -1014,6 +944,8 @@ export async function runLayer1(page, cdp, job) {
       delete window.__uiProbePrep;
       delete window.__uiProbeBaselineKeys;
       delete window.__uiProbeIgnore;
+      delete window.__uiProbeL1ScopeRoot;
+      delete window.__uiProbeL1BuildPrep;
     }).catch(() => {});
   }
 

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { startCommandServer, startStaticServer } from './server.mjs';
+import { settleVirtualTick } from './probes/helpers.mjs';
 import { runLayer0 } from './probes/layer0-churn.mjs';
 import { runLayer1 } from './probes/layer1-pseudo.mjs';
 import { runLayer2 } from './probes/layer2-mouse.mjs';
@@ -98,6 +99,59 @@ async function runSingleJob(browser, job, plan, bases, preloadCache) {
   try {
     await context.addInitScript((ctx) => {
       window.__UI_PROBE_CONTEXT__ = ctx;
+      window.__UI_PROBE_INFLIGHT__ = 0;
+      window.__UI_PROBE_IO_SEQ__ = 0;
+
+      const origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+      if (origFetch) {
+        window.fetch = function (...args) {
+          window.__UI_PROBE_INFLIGHT__ += 1;
+          window.__UI_PROBE_IO_SEQ__ += 1;
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            window.__UI_PROBE_INFLIGHT__ = Math.max(0, window.__UI_PROBE_INFLIGHT__ - 1);
+            window.__UI_PROBE_IO_SEQ__ += 1;
+          };
+          try {
+            const p = origFetch(...args);
+            if (p && typeof p.then === 'function') {
+              p.then(done, done);
+            } else {
+              done();
+            }
+            return p;
+          } catch (err) {
+            done();
+            throw err;
+          }
+        };
+      }
+
+      const origXhrSend = typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype?.send;
+      if (origXhrSend) {
+        XMLHttpRequest.prototype.send = function (...args) {
+          window.__UI_PROBE_INFLIGHT__ += 1;
+          window.__UI_PROBE_IO_SEQ__ += 1;
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            window.__UI_PROBE_INFLIGHT__ = Math.max(0, window.__UI_PROBE_INFLIGHT__ - 1);
+            window.__UI_PROBE_IO_SEQ__ += 1;
+          };
+          if (typeof this.addEventListener === 'function') {
+            this.addEventListener('loadend', done, { once: true });
+          }
+          try {
+            return origXhrSend.apply(this, args);
+          } catch (err) {
+            done();
+            throw err;
+          }
+        };
+      }
     }, {
       target: job.target,
       state: job.state,
@@ -144,9 +198,9 @@ async function runSingleJob(browser, job, plan, bases, preloadCache) {
       });
     } else {
       if (job.clock === 'virtual') {
-        await sleep(20);
+        await settleVirtualTick(page);
         await page.clock.runFor(500);
-        await sleep(20);
+        await settleVirtualTick(page);
       } else {
         await sleep(500);
       }
