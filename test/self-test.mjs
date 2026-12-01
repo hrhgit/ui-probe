@@ -8,6 +8,7 @@ import { parseArgs } from '../src/cli.mjs';
 import { loadRunPlan, parseViewport } from '../src/config.mjs';
 import { runSuite } from '../src/runner.mjs';
 import { startCommandServer } from '../src/server.mjs';
+import { formatHumanReport } from '../src/report.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
@@ -756,6 +757,183 @@ test('L0 honors ancestor --ignore selector and catches real fetch() async churn 
     assert.ok(
       fetchFinding.evidence.recreatedCount >= 4,
       `Expected recreatedCount >= 4 across fetch polls, got ${fetchFinding.evidence.recreatedCount}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('invalid concurrency is rejected up front and the text report tolerates missing jobs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-conc-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'page.html'), '<button>ok</button>');
+    for (const bad of [0, -2, 'auto', 1.5]) {
+      fs.writeFileSync(
+        path.join(tmpDir, 'ui-probe.config.json'),
+        JSON.stringify({ concurrency: bad, targets: [{ name: 'p', path: 'page.html' }] })
+      );
+      await assert.rejects(
+        () => loadRunPlan({ cwd: tmpDir, targets: [], opts: {} }),
+        /concurrency/,
+        `Expected concurrency ${JSON.stringify(bad)} to be rejected`
+      );
+    }
+    const text = formatHumanReport({
+      summary: { passedJobs: 0, totalJobs: 1, errors: 0, warnings: 0 },
+      concurrency: 1,
+      wallMs: 1,
+      jobs: [null],
+    });
+    assert.match(text, /0\/1 passed/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('L1 forces :focus and ancestor :focus-within, not only :focus-visible', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-focus-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'focus.html'),
+      `<style>
+        body { margin: 20px; font: 14px sans-serif; }
+        .row { display: flex; gap: 8px; }
+        button { border: 1px solid #333; padding: 4px 8px; background: #eee; }
+        #f1:focus { border-width: 8px; }
+        .wrap:focus-within { padding: 20px; }
+      </style>
+      <div class="row"><button id="f1">focus rule</button><span class="sib">neighbor A</span></div>
+      <div class="wrap row"><button id="f2">focus-within rule</button><span class="sib2">neighbor B</span></div>`
+    );
+    const plan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['focus.html'],
+      opts: { viewports: ['400x240'], layers: [1], screenshots: 'never' },
+    });
+    const report = await runSuite(plan);
+    const shifts = report.jobs[0].findings.filter((f) => f.rule === 'sibling-layout-shift');
+    assert.ok(shifts.some((f) => f.selector === 'button#f1'), `Expected :focus shift on #f1, got ${JSON.stringify(report.jobs[0].findings)}`);
+    assert.ok(shifts.some((f) => f.selector === 'button#f2'), `Expected :focus-within shift on #f2, got ${JSON.stringify(report.jobs[0].findings)}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('virtual-clock L1 re-measures baselines when data renders mid-probe; ready gate and io-pending warning', async () => {
+  const http = await import('node:http');
+  const buttons = Array.from({ length: 40 }, (_, i) => `<button class="b">btn ${i}</button>`).join('');
+  const midProbePage = `<style>
+      body { margin: 0; font: 14px sans-serif; }
+      #banner { height: 120px; background: #fcc; }
+      button { margin: 4px; padding: 6px 10px; }
+      button:hover { color: red; }
+    </style>
+    <div id="slot"></div>${buttons}
+    <script>
+      // Simulate data that lands while L1 is running: start the request when the probe's
+      // no-transition style appears, then render a banner that pushes every button down.
+      new MutationObserver((recs, mo) => {
+        if (!document.getElementById('__ui_probe_no_transition')) return;
+        mo.disconnect();
+        fetch('/api').then((r) => r.json()).then(() => {
+          const b = document.createElement('div');
+          b.id = 'banner';
+          document.getElementById('slot').appendChild(b);
+        });
+      }).observe(document.head, { childList: true });
+    </script>`;
+  const latePage = `<style>
+      body { margin: 0; font: 14px sans-serif; }
+      .row { display: flex; gap: 8px; }
+      #late-btn { border: 1px solid #333; }
+      #late-btn:hover { border-width: 6px; }
+    </style>
+    <div id="root"></div>
+    <script>
+      fetch('/slow').then((r) => r.json()).then(() => {
+        document.getElementById('root').innerHTML =
+          '<div class="row"><button id="late-btn">late</button><span class="sib">neighbor</span></div><p id="loaded">ok</p>';
+      });
+    </script>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[1,2,3]');
+    } else if (req.url === '/slow') {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      }, 700);
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(req.url.startsWith('/late') ? latePage : midProbePage);
+    }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-ready-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'ui-probe.config.mjs'),
+      `export default {
+        viewports: ['400x600'],
+        layers: [1],
+        screenshots: 'never',
+        targets: [
+          { name: 'mid', url: '${base}/mid' },
+          { name: 'late-noready', url: '${base}/late' },
+          { name: 'late-idle', url: '${base}/late', ready: { networkIdle: true, timeoutMs: 5000 } },
+          { name: 'late-selector', url: '${base}/late', ready: { selector: '#loaded', timeoutMs: 5000 } },
+          { name: 'late-timeout', url: '${base}/late', ready: { selector: '#never', timeoutMs: 150 } },
+        ],
+      };`
+    );
+    const plan = await loadRunPlan({ cwd: tmpDir, targets: [], opts: {} });
+    const report = await runSuite(plan);
+    const rules = (name) => report.jobs.find((j) => j.target === name).findings.map((f) => f.rule);
+
+    const mid = report.jobs.find((j) => j.target === 'mid').findings;
+    assert.ok(
+      !mid.some((f) => f.rule === 'hover-pointer-escape' || f.rule === 'hover-hit-occluded' || f.rule === 'sibling-layout-shift'),
+      `Expected no false positives from a mid-probe render, got ${JSON.stringify(mid)}`
+    );
+
+    assert.ok(rules('late-noready').includes('io-pending'), `Expected io-pending, got ${rules('late-noready')}`);
+    assert.ok(!rules('late-noready').includes('sibling-layout-shift'));
+    for (const name of ['late-idle', 'late-selector']) {
+      assert.ok(rules(name).includes('sibling-layout-shift'), `Expected ${name} to probe the loaded button, got ${rules(name)}`);
+      assert.ok(!rules(name).includes('io-pending') && !rules(name).includes('ready-timeout'), `${name}: ${rules(name)}`);
+    }
+    assert.ok(rules('late-timeout').includes('ready-timeout'), `Expected ready-timeout, got ${rules('late-timeout')}`);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('startCommandServer close() kills background children after the shell wrapper exits', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-orphan-'));
+  const http = await import('node:http');
+  const s = http.createServer();
+  await new Promise((r) => s.listen(0, '127.0.0.1', r));
+  const freePort = s.address().port;
+  await new Promise((r) => s.close(r));
+  const scriptPath = path.join(tmpDir, 'bg-server.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    `import http from 'node:http';
+http.createServer((req, res) => res.end('ok')).listen(${freePort}, '127.0.0.1');`
+  );
+  try {
+    const srv = await startCommandServer(
+      { command: `node ${JSON.stringify(scriptPath)} & sleep 0.3`, url: `http://127.0.0.1:${freePort}/`, timeoutMs: 5000 },
+      tmpDir
+    );
+    await new Promise((r) => setTimeout(r, 600)); // wrapper shell has exited; server lives on in the group
+    await srv.close();
+    await assert.rejects(
+      () => fetch(`http://127.0.0.1:${freePort}/`, { signal: AbortSignal.timeout(1000) }),
+      'Background server should be gone after close()'
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

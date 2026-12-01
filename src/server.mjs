@@ -143,17 +143,35 @@ export async function startCommandServer(startCfg, cwd) {
     stderrBuf = (stderrBuf + chunk.toString()).slice(-4000);
   });
 
+  const childExited = () => child.exitCode !== null || child.signalCode !== null;
+
+  // Always signal the whole process group: the shell wrapper may have exited while
+  // background/grandchild processes it spawned are still alive in the group.
   const killGroup = (signal) => {
-    if (child.exitCode !== null) return;
     try {
       if (process.platform !== 'win32') {
         process.kill(-child.pid, signal);
-      } else {
+      } else if (!childExited()) {
         child.kill(signal);
       }
     } catch {
-      // already exited
+      // ESRCH: group already gone
     }
+  };
+
+  const groupAlive = () => {
+    if (process.platform === 'win32') return !childExited();
+    try {
+      process.kill(-child.pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const releasePipes = () => {
+    child.stdout?.destroy();
+    child.stderr?.destroy();
   };
 
   let closed = false;
@@ -173,21 +191,13 @@ export async function startCommandServer(startCfg, cwd) {
     closed = true;
     process.removeListener('SIGINT', onSigint);
     process.removeListener('SIGTERM', onSigterm);
-    if (child.exitCode !== null) return;
-
-    await new Promise((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      child.once('exit', finish);
-      killGroup('SIGTERM');
-      const timer = setTimeout(() => {
-        killGroup('SIGKILL');
-        child.removeListener('exit', finish);
-        resolve();
-      }, 1500);
-    });
+    killGroup('SIGTERM');
+    const deadline = Date.now() + 1500;
+    while (groupAlive() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    if (groupAlive()) killGroup('SIGKILL');
+    releasePipes();
   };
 
   try {

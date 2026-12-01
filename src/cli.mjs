@@ -83,6 +83,9 @@ Options:
   --ignore <csv>           Additional CSS selectors to ignore
   --screenshots <mode>     fail | always | never (default: fail)
   --screenshot-dir <dir>   Screenshot output directory (default: .ui-probe-shots)
+  --wait-for <selector>    Wait until selector exists before probing (opt-in readiness)
+  --network-idle           Wait until no fetch/XHR (incl. body reads) is in flight before probing
+  --ready-timeout <ms>     Max readiness wait in ms (default: 10000)
   --chromium <path>        Explicit Chromium executable path
   --json                   Output JSON report on stdout
   --strict                 Treat warnings as failures (exit code 1)
@@ -192,6 +195,21 @@ export function parseArgs(argv) {
       case 'screenshot-dir':
         opts.screenshotDir = nextVal();
         break;
+      case 'wait-for': {
+        const sel = nextVal().trim();
+        if (!sel) throw new Error('--wait-for requires a CSS selector');
+        opts.waitFor = sel;
+        break;
+      }
+      case 'network-idle':
+        opts.networkIdle = true;
+        break;
+      case 'ready-timeout': {
+        const ms = Number(nextVal());
+        if (!Number.isFinite(ms) || ms < 0) throw new Error('--ready-timeout must be a non-negative number of ms');
+        opts.readyTimeout = ms;
+        break;
+      }
       case 'chromium':
         opts.chromium = nextVal();
         break;

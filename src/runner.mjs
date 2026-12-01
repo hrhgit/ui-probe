@@ -79,6 +79,46 @@ function sanitizeShotName(jobId) {
   return jobId.replace(/:/g, '--').replace(/\//g, '__').replace(/[^a-zA-Z0-9._-]+/g, '_') + '.png';
 }
 
+async function waitForReady(page, job) {
+  const { selector = null, networkIdle = false, timeoutMs = 10000 } = job.ready;
+  const deadline = Date.now() + timeoutMs;
+  let selectorOk = !selector;
+  let idleStreak = 0;
+  while (true) {
+    const state = await page.evaluate((sel) => ({
+      found: sel ? Boolean(document.querySelector(sel)) : true,
+      inFlight: window.__UI_PROBE_INFLIGHT__ || 0,
+    }), selector).catch(() => ({ found: false, inFlight: 1 }));
+    selectorOk = selectorOk || state.found;
+    idleStreak = state.inFlight === 0 ? idleStreak + 1 : 0;
+    const idleOk = !networkIdle || idleStreak >= 3;
+    if (selectorOk && idleOk) break;
+    if (Date.now() >= deadline) {
+      const missing = [
+        !selectorOk ? `selector ${selector} never appeared` : '',
+        !idleOk ? `${state.inFlight} request(s) still in flight` : '',
+      ].filter(Boolean).join('; ');
+      return {
+        layer: 0,
+        rule: 'ready-timeout',
+        severity: 'warning',
+        selector: selector || '(network)',
+        message: `Page was not ready after ${timeoutMs}ms (${missing}); probing anyway`,
+        hint: 'Raise ready.timeoutMs or check that the readiness selector / network requests can complete.',
+      };
+    }
+    if (!selectorOk && job.clock === 'virtual') {
+      // Selector may depend on app timers, which only run when the virtual clock advances.
+      await page.clock.runFor(50);
+      await settleVirtualTick(page);
+    } else {
+      await sleep(25);
+    }
+  }
+  if (job.clock === 'virtual') await settleVirtualTick(page);
+  return null;
+}
+
 async function runSingleJob(browser, job, plan, bases, preloadCache) {
   const startedAt = Date.now();
   const findings = [];
@@ -127,6 +167,39 @@ async function runSingleJob(browser, job, plan, bases, preloadCache) {
             throw err;
           }
         };
+      }
+
+      // Response body reads (json/text/...) are separate async I/O after fetch() resolves on headers;
+      // track them too so settling waits for the data the app actually renders from.
+      const RespProto = typeof Response !== 'undefined' ? Response.prototype : null;
+      if (RespProto) {
+        for (const method of ['arrayBuffer', 'blob', 'bytes', 'formData', 'json', 'text']) {
+          const origRead = RespProto[method];
+          if (typeof origRead !== 'function') continue;
+          RespProto[method] = function (...args) {
+            window.__UI_PROBE_INFLIGHT__ += 1;
+            window.__UI_PROBE_IO_SEQ__ += 1;
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              window.__UI_PROBE_INFLIGHT__ = Math.max(0, window.__UI_PROBE_INFLIGHT__ - 1);
+              window.__UI_PROBE_IO_SEQ__ += 1;
+            };
+            try {
+              const p = origRead.apply(this, args);
+              if (p && typeof p.then === 'function') {
+                p.then(done, done);
+              } else {
+                done();
+              }
+              return p;
+            } catch (err) {
+              done();
+              throw err;
+            }
+          };
+        }
       }
 
       const origXhrSend = typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype?.send;
@@ -205,6 +278,11 @@ async function runSingleJob(browser, job, plan, bases, preloadCache) {
         await sleep(500);
       }
 
+      if (job.ready) {
+        const readyIssue = await waitForReady(page, job);
+        if (readyIssue) findings.push(readyIssue);
+      }
+
       if (job.layers.includes(0)) {
         findings.push(...(await runLayer0(page, job)));
       }
@@ -220,6 +298,18 @@ async function runSingleJob(browser, job, plan, bases, preloadCache) {
 
       if (job.layers.includes(2)) {
         findings.push(...(await runLayer2(page, job, findings)));
+      }
+
+      const pending = await page.evaluate(() => window.__UI_PROBE_INFLIGHT__ || 0).catch(() => 0);
+      if (pending > 0) {
+        findings.push({
+          layer: 0,
+          rule: 'io-pending',
+          severity: 'warning',
+          selector: '(network)',
+          message: `${pending} fetch/XHR request(s) were still pending when probing finished; results may reflect a loading state`,
+          hint: 'Use the `ready` option (waitFor selector and/or networkIdle) so probes run after data has rendered.',
+        });
       }
     }
 
@@ -368,7 +458,7 @@ export async function runSuite(plan) {
     const passedJobs = results.filter((j) => j.ok).length;
 
     return {
-      ok: results.every((j) => j.ok),
+      ok: results.length === plan.jobs.length && results.every((j) => j && j.ok),
       wallMs: Date.now() - suiteStart,
       concurrency: workerCount,
       summary: {

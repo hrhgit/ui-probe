@@ -511,6 +511,7 @@ export async function runLayer1(page, cdp, job) {
         }
 
         return {
+          gen: window.__uiProbeL1MutGen || 0,
           beforeRect: r,
           cx,
           cy,
@@ -533,6 +534,22 @@ export async function runLayer1(page, cdp, job) {
 
       window.__uiProbeL1ScopeRoot = computeScopeRoot;
       window.__uiProbeL1BuildPrep = buildTargetPrep;
+
+      if (precomputePrep) {
+        // Virtual-clock preps are measured once up front; count later DOM mutations (e.g. a late
+        // fetch render) so each check can detect a stale baseline and re-measure it.
+        window.__uiProbeL1MutGen = 0;
+        const mutObserver = new MutationObserver(() => {
+          window.__uiProbeL1MutGen += 1;
+        });
+        mutObserver.observe(document.documentElement, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          characterData: true,
+        });
+        window.__uiProbeL1MutObserver = mutObserver;
+      }
 
       for (const item of rawTargets) {
         const t = item.el;
@@ -572,6 +589,13 @@ export async function runLayer1(page, cdp, job) {
         for (const n of activeNodes) activeUnionSet.add(getUniqueIdx(n));
         const activeUnionIndices = needsActive ? [...activeUnionSet] : [];
         const targetUniqueIdx = needsFocus ? getUniqueIdx(t) : null;
+        // Real focus also matches :focus-within on every ancestor of the focused element.
+        const focusWithinIndices = needsFocus
+          ? chainNodes
+              .slice(1)
+              .filter((n) => !cssomComplete || focusAll || (focusSel && n.matches(focusSel)))
+              .map(getUniqueIdx)
+          : [];
         const scopeRoot = computeScopeRoot(t);
 
         if (precomputePrep) {
@@ -591,6 +615,7 @@ export async function runLayer1(page, cdp, job) {
           hoverChainIndices,
           activeUnionIndices,
           targetUniqueIdx,
+          focusWithinIndices,
         });
       }
 
@@ -669,9 +694,9 @@ export async function runLayer1(page, cdp, job) {
         const meta = setupAndDiscovery.targets[i];
         let prepOk = true;
 
-        if (!isVirtual) {
+        const measurePrep = async (intoVirtualSlot) => {
           await setForcedMap(new Map());
-          const livePrep = await page.evaluate(({ index, ignore, hoverNodeIndices }) => {
+          const livePrep = await page.evaluate(({ index, ignore, hoverNodeIndices, virtualSlot }) => {
             const H = window.__uiProbeHelpers;
             const target = window.__uiProbeTargets?.[index];
             if (!target || !target.isConnected || !H.isVisibleElement(target, ignore)) {
@@ -698,7 +723,7 @@ export async function runLayer1(page, cdp, job) {
               bsh: document.body.scrollHeight,
             };
 
-            window.__uiProbePrep = window.__uiProbeL1BuildPrep(
+            const prep = window.__uiProbeL1BuildPrep(
               target,
               { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
               cs.pointerEvents !== 'none',
@@ -707,13 +732,38 @@ export async function runLayer1(page, cdp, job) {
               scopeRoot,
               liveDocScroll
             );
+            if (virtualSlot) {
+              // The page changed since discovery: refresh the shared rest-state baselines too.
+              window.__uiProbePrepped[index] = prep;
+              if (window.__uiProbeRefreshedGen === prep.gen) return { skip: false };
+              window.__uiProbeRefreshedGen = prep.gen;
+              for (const item of window.__uiProbeGlobalPool || []) {
+                if (!item.el.isConnected) continue;
+                const gr = item.el.getBoundingClientRect();
+                item.left = gr.left;
+                item.top = gr.top;
+                item.width = gr.width;
+                item.height = gr.height;
+              }
+              const baselineKeys = window.__uiProbeBaselineKeys;
+              if (baselineKeys) {
+                for (const iss of H.checkLayoutIssues(window.__uiProbeIgnore ?? ignore)) baselineKeys.add(iss.key);
+              }
+            } else {
+              window.__uiProbePrep = prep;
+            }
             return { skip: false };
           }, {
             index: i,
             ignore: job.ignore,
             hoverNodeIndices: meta.hoverChainIndices,
+            virtualSlot: intoVirtualSlot,
           });
-          if (livePrep.skip) prepOk = false;
+          return !livePrep.skip;
+        };
+
+        if (!isVirtual) {
+          prepOk = await measurePrep(false);
         }
 
         if (!prepOk) continue;
@@ -724,6 +774,7 @@ export async function runLayer1(page, cdp, job) {
             const target = window.__uiProbeTargets?.[index];
             const prepData = isVirtualMode ? window.__uiProbePrepped?.[index] : window.__uiProbePrep;
             if (!target || !target.isConnected || !prepData) return { detached: true };
+            if (isVirtualMode && prepData.gen !== (window.__uiProbeL1MutGen || 0)) return { stale: true };
 
             // Force synchronous layout recalculation
             void document.body.offsetHeight;
@@ -832,8 +883,20 @@ export async function runLayer1(page, cdp, job) {
             };
           }, { index: i, ignoreFallback: job.ignore, label: pseudoLabel, isVirtualMode: isVirtual });
 
+        // In virtual-clock mode, re-measure the rest baseline once if the DOM changed since it was taken.
+        const runCheck = async (pseudoLabel, desired) => {
+          await setForcedMap(desired);
+          let check = await evaluateCheck(pseudoLabel);
+          if (check.stale) {
+            if (!(await measurePrep(true))) return { detached: true };
+            await setForcedMap(desired);
+            check = await evaluateCheck(pseudoLabel);
+          }
+          return check;
+        };
+
         const recordCheckFindings = (pseudoLabel, check) => {
-          if (check.detached) return;
+          if (check.detached || check.stale) return;
 
           if (check.retracted.length || check.centerEscaped) {
             pushFinding({
@@ -896,8 +959,7 @@ export async function runLayer1(page, cdp, job) {
             if (nid) desired.set(nid, ['hover']);
           }
           if (desired.size) {
-            await setForcedMap(desired);
-            const hoverCheck = await evaluateCheck(':hover');
+            const hoverCheck = await runCheck(':hover', desired);
             recordCheckFindings(':hover', hoverCheck);
             targetDetached = Boolean(hoverCheck.detached);
           }
@@ -910,8 +972,7 @@ export async function runLayer1(page, cdp, job) {
             if (nid) desired.set(nid, ['hover', 'active']);
           }
           if (desired.size) {
-            await setForcedMap(desired);
-            const activeCheck = await evaluateCheck(':hover:active');
+            const activeCheck = await runCheck(':hover:active', desired);
             recordCheckFindings(':hover:active', activeCheck);
             targetDetached = Boolean(activeCheck.detached);
           }
@@ -920,8 +981,12 @@ export async function runLayer1(page, cdp, job) {
         if (!targetDetached && meta.needsFocus && meta.targetUniqueIdx !== null) {
           const targetNid = uniqueNodeIds[meta.targetUniqueIdx];
           if (targetNid) {
-            await setForcedMap(new Map([[targetNid, ['focus-visible']]]));
-            const focusCheck = await evaluateCheck(':focus-visible');
+            const desired = new Map([[targetNid, ['focus', 'focus-visible', 'focus-within']]]);
+            for (const uIdx of meta.focusWithinIndices) {
+              const nid = uniqueNodeIds[uIdx];
+              if (nid && nid !== targetNid) desired.set(nid, ['focus-within']);
+            }
+            const focusCheck = await runCheck(':focus-visible', desired);
             recordCheckFindings(':focus-visible', focusCheck);
           }
         }
@@ -931,6 +996,10 @@ export async function runLayer1(page, cdp, job) {
     }
   } finally {
     await page.evaluate(() => {
+      window.__uiProbeL1MutObserver?.disconnect();
+      delete window.__uiProbeL1MutObserver;
+      delete window.__uiProbeL1MutGen;
+      delete window.__uiProbeRefreshedGen;
       document.getElementById('__ui_probe_no_transition')?.remove();
       delete window.__uiProbeTargets;
       delete window.__uiProbeBeforeOthers;

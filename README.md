@@ -49,6 +49,9 @@ ui-probe run http://127.0.0.1:3000 --layers 0,1,2 --json
 - `--ignore <csv>`: Additional CSS selectors to ignore
 - `--screenshots <fail|always|never>`: Failure screenshot capture mode (default: `fail`)
 - `--screenshot-dir <dir>`: Output directory for screenshots (default: `.ui-probe-shots`)
+- `--wait-for <selector>`: Opt-in readiness: wait until `selector` exists before probing
+- `--network-idle`: Opt-in readiness: wait until no `fetch`/XHR (including response body reads) is in flight
+- `--ready-timeout <ms>`: Max readiness wait (default: `10000`); on timeout a `ready-timeout` warning is reported and probing continues
 - `--json`: Print structured JSON report on stdout
 - `--strict`: Exit `1` on warnings as well as errors
 
@@ -59,11 +62,13 @@ export default {
   // Optional command to start a local dev server
   // start: { command: 'npm run dev', url: 'http://127.0.0.1:3000' },
   root: '.',
-  concurrency: 6,
+  concurrency: 6, // positive integer
   layers: [0, 1],
   dwellMs: 4000,
   clock: 'virtual',
   preload: './tools/ui-probe/shim.js', // receives window.__UI_PROBE_CONTEXT__
+  // Optional readiness gate (global or per target; CLI flags override):
+  // ready: { selector: '#list li', networkIdle: true, timeoutMs: 10000 },
   targets: [
     {
       name: 'panel',
@@ -91,6 +96,14 @@ export default {
 | **L2** | `hover-edge-oscillation` | error | Repeated `mouseenter`/`mouseleave` events when pointer rests 2px inside element edge |
 | **L2** | `hover-dwell-unstable` | error / warning | Target element detaches or loses `:hover` while pointer dwells |
 | **L2** | `slow-click-dropped` | error | Target detaches between `mousedown` and `mouseup` across a refresh tick |
+| — | `io-pending` | warning | `fetch`/XHR requests were still in flight when probing finished (results may reflect a loading state) |
+| — | `ready-timeout` | warning | The opt-in `ready` gate (selector / network idle) did not pass within `timeoutMs` |
+
+### Readiness
+
+By default probing starts right after `load` plus a short settle. Pages that render from slow API
+responses can be probed before their data arrives. Set `ready` (config, global or per target) or use
+`--wait-for` / `--network-idle` to wait first.
 
 ## Using as an AI Agent Skill
 
