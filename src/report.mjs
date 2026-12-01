@@ -9,6 +9,7 @@ export function formatHumanReport(report) {
   );
 
   for (const job of jobs) {
+    if (!job) continue;
     const status = job.ok ? 'PASS' : 'FAIL';
     const counts = job.findings.length
       ? ` (${job.findings.filter((f) => f.severity === 'error').length} err, ${job.findings.filter((f) => f.severity === 'warning').length} warn)`

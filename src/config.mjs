@@ -86,6 +86,44 @@ function deriveNameFromPath(relPath) {
 
 const VALID_THEMES = new Set(['light', 'dark', 'no-preference']);
 
+// Normalizes one ready source (global, target, or CLI) to canonical keys so sources can be merged.
+// Returns null when unset and false when explicitly disabled.
+function readyPartial(raw, label) {
+  if (raw == null) return null;
+  if (raw === false) return false;
+  if (raw === true) return { networkIdle: true };
+  if (typeof raw === 'string') return { selector: raw };
+  if (typeof raw !== 'object') {
+    throw new Error(`Invalid ${label} configuration; expected { selector, networkIdle, timeoutMs, idleMs }`);
+  }
+  const out = {};
+  const selector = raw.selector ?? raw.waitFor;
+  if (selector !== undefined) out.selector = selector;
+  if (raw.networkIdle !== undefined) out.networkIdle = Boolean(raw.networkIdle);
+  if (raw.timeoutMs !== undefined) out.timeoutMs = raw.timeoutMs;
+  if (raw.idleMs !== undefined) out.idleMs = raw.idleMs;
+  return out;
+}
+
+function finalizeReady(merged) {
+  if (!merged) return null;
+  const selector = merged.selector ?? null;
+  const networkIdle = Boolean(merged.networkIdle);
+  const timeoutMs = merged.timeoutMs ?? 10000;
+  const idleMs = merged.idleMs ?? 500;
+  if (selector !== null && (typeof selector !== 'string' || !selector.trim())) {
+    throw new Error('ready.selector must be a non-empty CSS selector string');
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new Error('ready.timeoutMs must be a non-negative number');
+  }
+  if (!Number.isFinite(idleMs) || idleMs < 0) {
+    throw new Error('ready.idleMs must be a non-negative number');
+  }
+  if (!selector && !networkIdle) return null;
+  return { selector, networkIdle, timeoutMs, idleMs };
+}
+
 function validateThemes(themes) {
   for (const th of themes) {
     if (!VALID_THEMES.has(th)) {
@@ -182,6 +220,9 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
   const rootDir = path.resolve(baseDir, rawConfig.root || '.');
   const defaultConcurrency = Math.max(1, Math.min(os.cpus().length || 4, 6));
   const concurrency = opts.concurrency ?? rawConfig.concurrency ?? defaultConcurrency;
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new Error(`Invalid concurrency ${JSON.stringify(concurrency)}; expected a positive integer`);
+  }
 
   let layers = opts.layers ?? rawConfig.layers ?? [0, 1];
   layers = [...new Set(layers.map(Number).filter((n) => [0, 1, 2].includes(n)))];
@@ -211,6 +252,15 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
 
   const defaultViewports = (opts.viewports ?? rawConfig.viewports ?? ['1280x800']).map(parseViewport);
   const defaultThemes = validateThemes(opts.themes ?? rawConfig.themes ?? ['light']);
+
+  const cliReady = opts.waitFor || opts.networkIdle || opts.readyTimeout != null
+    ? {
+        ...(opts.waitFor ? { selector: opts.waitFor } : {}),
+        ...(opts.networkIdle ? { networkIdle: true } : {}),
+        ...(opts.readyTimeout != null ? { timeoutMs: opts.readyTimeout } : {}),
+      }
+    : null;
+  const globalReady = readyPartial(rawConfig.ready, 'ready');
 
   const hasStartUrl = Boolean(rawConfig.start && typeof rawConfig.start === 'object' && rawConfig.start.url);
 
@@ -277,6 +327,13 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
     const finalLayers = [...new Set(jobLayers.map(Number).filter((n) => [0, 1, 2].includes(n)))].sort((a, b) => a - b);
     const jobDwellMs = opts.dwellMs ?? t.dwellMs ?? rawConfig.dwellMs ?? 3500;
     const jobClock = opts.clock ?? t.clock ?? rawConfig.clock ?? 'virtual';
+    const targetReady = readyPartial(t.ready, `targets[${JSON.stringify(rawName)}].ready`);
+    // `ready: false` on a target opts out of the global gate; CLI flags still apply.
+    const readySources = targetReady === false
+      ? [cliReady]
+      : [globalReady || null, targetReady, cliReady];
+    const presentSources = readySources.filter(Boolean);
+    const jobReady = finalizeReady(presentSources.length ? Object.assign({}, ...presentSources) : null);
 
     for (const st of states) {
       for (const viewport of viewports) {
@@ -299,6 +356,7 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
             dwellMs: jobDwellMs,
             clock: jobClock,
             maxElements: t.maxElements ?? maxElements,
+            ready: jobReady,
           });
         }
       }

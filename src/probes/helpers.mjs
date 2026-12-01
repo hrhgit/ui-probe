@@ -6,12 +6,15 @@ const settleSleep = (ms) => new Promise((r) => setTimeout(r, ms));
  */
 export async function settleVirtualTick(page, { maxWaitMs = 60 } = {}) {
   const first = await page.evaluate(() => {
-    const seqBefore = window.__UI_PROBE_IO_SEQ__ || 0;
+    // Compare against the sequence observed at the end of the previous settle, so I/O started
+    // while the virtual clock was advanced (before this call) is still noticed.
+    const seqBefore = window.__UI_PROBE_IO_SEEN__ ?? 0;
     return new Promise((resolve) => {
       const ch = new MessageChannel();
       ch.port1.onmessage = () => {
         const inFlight = window.__UI_PROBE_INFLIGHT__ || 0;
         const seqAfter = window.__UI_PROBE_IO_SEQ__ || 0;
+        if (inFlight === 0) window.__UI_PROBE_IO_SEEN__ = seqAfter;
         resolve({ inFlight, ioChanged: seqAfter !== seqBefore });
       };
       ch.port2.postMessage(null);
@@ -33,7 +36,12 @@ export async function settleVirtualTick(page, { maxWaitMs = 60 } = {}) {
     const ch1 = new MessageChannel();
     const ch2 = new MessageChannel();
     ch1.port1.onmessage = () => ch2.port2.postMessage(null);
-    ch2.port1.onmessage = () => resolve();
+    ch2.port1.onmessage = () => {
+      if ((window.__UI_PROBE_INFLIGHT__ || 0) === 0) {
+        window.__UI_PROBE_IO_SEEN__ = window.__UI_PROBE_IO_SEQ__ || 0;
+      }
+      resolve();
+    };
     ch1.port2.postMessage(null);
   })).catch(() => {});
 }
