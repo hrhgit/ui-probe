@@ -90,6 +90,7 @@ export async function runLayer1(page, cdp, job) {
       const baselineSet = new Set(baselineLayout.map((item) => item.key));
       for (const item of frozenBaseline) baselineSet.add(item.key);
       window.__uiProbeBaselineKeys = baselineSet;
+      window.__uiProbeReportedRestKeys = new Set(baselineSet);
 
       if (!document.body) {
         return { baselineLayout, targets: [], uniqueCount: 0, globalPoolCount: 0 };
@@ -461,6 +462,26 @@ export async function runLayer1(page, cdp, job) {
       };
       window.__uiProbeGlobalPool = globalPool;
       window.__uiProbeVisibleSet = visibleSet;
+      // Re-walks the page after a late render so newly inserted/visible neighbors take part in shift checks.
+      window.__uiProbeL1RebuildPool = () => {
+        globalPool.length = 0;
+        const walk = (el) => {
+          if (matchesIgnore(el)) return;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01) return;
+          if (el !== document.body) {
+            const r = el.getBoundingClientRect();
+            if (r.width >= 2 && r.height >= 2 && r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh) {
+              visibleSet.add(el);
+              if (globalPool.length < 200) {
+                globalPool.push({ el, left: r.left, top: r.top, width: r.width, height: r.height });
+              }
+            }
+          }
+          for (let c = el.firstElementChild; c; c = c.nextElementSibling) walk(c);
+        };
+        walk(document.body);
+      };
       window.__uiProbeDocScroll = restDocScroll;
 
       const computeScopeRoot = (t) => {
@@ -579,7 +600,10 @@ export async function runLayer1(page, cdp, job) {
         const needsFocus = Boolean(
           !disabled &&
             focusable &&
-            (!cssomComplete || focusAll || (focusSel && chainNodes.some((n) => n.matches(focusSel))))
+            (!cssomComplete ||
+              focusAll ||
+              (focusSel &&
+                (chainNodes.some((n) => n.matches(focusSel)) || document.documentElement.matches(focusSel))))
         );
 
         if (!needsHover && !needsActive && !needsFocus) continue;
@@ -590,9 +614,9 @@ export async function runLayer1(page, cdp, job) {
         const activeUnionIndices = needsActive ? [...activeUnionSet] : [];
         const targetUniqueIdx = needsFocus ? getUniqueIdx(t) : null;
         // Real focus also matches :focus-within on every ancestor of the focused element.
+        // chainNodes stops below <html>, so include the root element explicitly (e.g. html:focus-within).
         const focusWithinIndices = needsFocus
-          ? chainNodes
-              .slice(1)
+          ? [...chainNodes.slice(1), document.documentElement]
               .filter((n) => !cssomComplete || focusAll || (focusSel && n.matches(focusSel)))
               .map(getUniqueIdx)
           : [];
@@ -723,6 +747,25 @@ export async function runLayer1(page, cdp, job) {
               bsh: document.body.scrollHeight,
             };
 
+            let newRestIssues = [];
+            if (virtualSlot && window.__uiProbeRefreshedGen !== (window.__uiProbeL1MutGen || 0)) {
+              // The page changed since discovery: refresh the shared rest-state baselines once per DOM generation.
+              window.__uiProbeRefreshedGen = window.__uiProbeL1MutGen || 0;
+              window.__uiProbeL1RebuildPool?.();
+              const restIssues = H.checkLayoutIssues(window.__uiProbeIgnore ?? ignore);
+              const reported = window.__uiProbeReportedRestKeys;
+              if (reported) {
+                newRestIssues = restIssues.filter((iss) => !reported.has(iss.key));
+                for (const iss of newRestIssues) reported.add(iss.key);
+              }
+              const baselineKeys = window.__uiProbeBaselineKeys;
+              if (baselineKeys) {
+                // Replace (not extend) so issues fixed by the late render are no longer filtered out.
+                baselineKeys.clear();
+                for (const iss of restIssues) baselineKeys.add(iss.key);
+              }
+            }
+
             const prep = window.__uiProbeL1BuildPrep(
               target,
               { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
@@ -733,32 +776,27 @@ export async function runLayer1(page, cdp, job) {
               liveDocScroll
             );
             if (virtualSlot) {
-              // The page changed since discovery: refresh the shared rest-state baselines too.
               window.__uiProbePrepped[index] = prep;
-              if (window.__uiProbeRefreshedGen === prep.gen) return { skip: false };
-              window.__uiProbeRefreshedGen = prep.gen;
-              for (const item of window.__uiProbeGlobalPool || []) {
-                if (!item.el.isConnected) continue;
-                const gr = item.el.getBoundingClientRect();
-                item.left = gr.left;
-                item.top = gr.top;
-                item.width = gr.width;
-                item.height = gr.height;
-              }
-              const baselineKeys = window.__uiProbeBaselineKeys;
-              if (baselineKeys) {
-                for (const iss of H.checkLayoutIssues(window.__uiProbeIgnore ?? ignore)) baselineKeys.add(iss.key);
-              }
             } else {
               window.__uiProbePrep = prep;
             }
-            return { skip: false };
+            return { skip: false, newRestIssues };
           }, {
             index: i,
             ignore: job.ignore,
             hoverNodeIndices: meta.hoverChainIndices,
             virtualSlot: intoVirtualSlot,
           });
+          for (const issue of livePrep.newRestIssues || []) {
+            pushFinding({
+              layer: 1,
+              rule: 'layout-overflow',
+              severity: 'error',
+              selector: issue.selector,
+              message: issue.message,
+              hint: 'Ensure containers allow shrinking (min-width: 0), scroll cleanly, or mark intentional decorations with data-allow-overflow.',
+            });
+          }
           return !livePrep.skip;
         };
 
@@ -1000,6 +1038,8 @@ export async function runLayer1(page, cdp, job) {
       delete window.__uiProbeL1MutObserver;
       delete window.__uiProbeL1MutGen;
       delete window.__uiProbeRefreshedGen;
+      delete window.__uiProbeL1RebuildPool;
+      delete window.__uiProbeReportedRestKeys;
       document.getElementById('__ui_probe_no_transition')?.remove();
       delete window.__uiProbeTargets;
       delete window.__uiProbeBeforeOthers;

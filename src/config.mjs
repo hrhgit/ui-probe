@@ -86,21 +86,42 @@ function deriveNameFromPath(relPath) {
 
 const VALID_THEMES = new Set(['light', 'dark', 'no-preference']);
 
-function normalizeReady(raw) {
-  if (raw == null || raw === false) return null;
-  if (typeof raw === 'string') raw = { selector: raw };
-  if (typeof raw !== 'object') throw new Error('Invalid ready configuration; expected { selector, networkIdle, timeoutMs }');
-  const selector = raw.selector ?? raw.waitFor ?? null;
-  const networkIdle = Boolean(raw.networkIdle);
-  const timeoutMs = raw.timeoutMs ?? 10000;
+// Normalizes one ready source (global, target, or CLI) to canonical keys so sources can be merged.
+// Returns null when unset and false when explicitly disabled.
+function readyPartial(raw, label) {
+  if (raw == null) return null;
+  if (raw === false) return false;
+  if (raw === true) return { networkIdle: true };
+  if (typeof raw === 'string') return { selector: raw };
+  if (typeof raw !== 'object') {
+    throw new Error(`Invalid ${label} configuration; expected { selector, networkIdle, timeoutMs, idleMs }`);
+  }
+  const out = {};
+  const selector = raw.selector ?? raw.waitFor;
+  if (selector !== undefined) out.selector = selector;
+  if (raw.networkIdle !== undefined) out.networkIdle = Boolean(raw.networkIdle);
+  if (raw.timeoutMs !== undefined) out.timeoutMs = raw.timeoutMs;
+  if (raw.idleMs !== undefined) out.idleMs = raw.idleMs;
+  return out;
+}
+
+function finalizeReady(merged) {
+  if (!merged) return null;
+  const selector = merged.selector ?? null;
+  const networkIdle = Boolean(merged.networkIdle);
+  const timeoutMs = merged.timeoutMs ?? 10000;
+  const idleMs = merged.idleMs ?? 500;
   if (selector !== null && (typeof selector !== 'string' || !selector.trim())) {
     throw new Error('ready.selector must be a non-empty CSS selector string');
   }
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
     throw new Error('ready.timeoutMs must be a non-negative number');
   }
+  if (!Number.isFinite(idleMs) || idleMs < 0) {
+    throw new Error('ready.idleMs must be a non-negative number');
+  }
   if (!selector && !networkIdle) return null;
-  return { selector, networkIdle, timeoutMs };
+  return { selector, networkIdle, timeoutMs, idleMs };
 }
 
 function validateThemes(themes) {
@@ -239,9 +260,7 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
         ...(opts.readyTimeout != null ? { timeoutMs: opts.readyTimeout } : {}),
       }
     : null;
-  const globalReadyRaw = rawConfig.ready && typeof rawConfig.ready === 'object'
-    ? rawConfig.ready
-    : (rawConfig.ready ? { selector: rawConfig.ready } : null);
+  const globalReady = readyPartial(rawConfig.ready, 'ready');
 
   const hasStartUrl = Boolean(rawConfig.start && typeof rawConfig.start === 'object' && rawConfig.start.url);
 
@@ -308,12 +327,13 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
     const finalLayers = [...new Set(jobLayers.map(Number).filter((n) => [0, 1, 2].includes(n)))].sort((a, b) => a - b);
     const jobDwellMs = opts.dwellMs ?? t.dwellMs ?? rawConfig.dwellMs ?? 3500;
     const jobClock = opts.clock ?? t.clock ?? rawConfig.clock ?? 'virtual';
-    const targetReadyRaw = t.ready && typeof t.ready === 'object' ? t.ready : (t.ready ? { selector: t.ready } : null);
-    const jobReady = normalizeReady(
-      globalReadyRaw || targetReadyRaw || cliReady
-        ? { ...globalReadyRaw, ...targetReadyRaw, ...cliReady }
-        : null
-    );
+    const targetReady = readyPartial(t.ready, `targets[${JSON.stringify(rawName)}].ready`);
+    // `ready: false` on a target opts out of the global gate; CLI flags still apply.
+    const readySources = targetReady === false
+      ? [cliReady]
+      : [globalReady || null, targetReady, cliReady];
+    const presentSources = readySources.filter(Boolean);
+    const jobReady = finalizeReady(presentSources.length ? Object.assign({}, ...presentSources) : null);
 
     for (const st of states) {
       for (const viewport of viewports) {

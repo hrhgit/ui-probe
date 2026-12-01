@@ -80,23 +80,30 @@ function sanitizeShotName(jobId) {
 }
 
 async function waitForReady(page, job) {
-  const { selector = null, networkIdle = false, timeoutMs = 10000 } = job.ready;
+  const { selector = null, networkIdle = false, timeoutMs = 10000, idleMs = 500 } = job.ready;
+  const isVirtual = job.clock === 'virtual';
   const deadline = Date.now() + timeoutMs;
-  let selectorOk = !selector;
-  let idleStreak = 0;
+  let quietMs = 0;
+  let lastSeq = null;
+  let lastStepMs = 0;
+  let state = null;
   while (true) {
-    const state = await page.evaluate((sel) => ({
+    state = await page.evaluate((sel) => ({
       found: sel ? Boolean(document.querySelector(sel)) : true,
       inFlight: window.__UI_PROBE_INFLIGHT__ || 0,
-    }), selector).catch(() => ({ found: false, inFlight: 1 }));
-    selectorOk = selectorOk || state.found;
-    idleStreak = state.inFlight === 0 ? idleStreak + 1 : 0;
-    const idleOk = !networkIdle || idleStreak >= 3;
-    if (selectorOk && idleOk) break;
+      seq: window.__UI_PROBE_IO_SEQ__ || 0,
+    }), selector).catch(() => ({ found: false, inFlight: 1, seq: -1 }));
+    // Idle means no request in flight and none started/finished for a whole quiet window.
+    if (state.inFlight === 0 && state.seq === lastSeq) quietMs += lastStepMs;
+    else quietMs = 0;
+    lastSeq = state.seq;
+    const idleOk = !networkIdle || (state.inFlight === 0 && quietMs >= idleMs);
+    // Selector readiness uses the current observation, so an element that vanished again is not ready.
+    if (state.found && idleOk) break;
     if (Date.now() >= deadline) {
       const missing = [
-        !selectorOk ? `selector ${selector} never appeared` : '',
-        !idleOk ? `${state.inFlight} request(s) still in flight` : '',
+        !state.found ? `selector ${selector} not present` : '',
+        !idleOk ? `network not idle (${state.inFlight} request(s) in flight)` : '',
       ].filter(Boolean).join('; ');
       return {
         layer: 0,
@@ -107,15 +114,18 @@ async function waitForReady(page, job) {
         hint: 'Raise ready.timeoutMs or check that the readiness selector / network requests can complete.',
       };
     }
-    if (!selectorOk && job.clock === 'virtual') {
-      // Selector may depend on app timers, which only run when the virtual clock advances.
+    const advanceVirtual = isVirtual && (state.inFlight === 0 || !networkIdle);
+    if (advanceVirtual) {
+      // App timers (which may render the selector or start requests) only run when the virtual clock
+      // advances; while real I/O is in flight, wait in real time instead of racing virtual time ahead.
       await page.clock.runFor(50);
       await settleVirtualTick(page);
     } else {
       await sleep(25);
     }
+    lastStepMs = advanceVirtual ? 50 : 25;
   }
-  if (job.clock === 'virtual') await settleVirtualTick(page);
+  if (isVirtual) await settleVirtualTick(page);
   return null;
 }
 
@@ -456,9 +466,11 @@ export async function runSuite(plan) {
       0
     );
     const passedJobs = results.filter((j) => j.ok).length;
+    // `results` is preallocated and `every`/`filter` skip holes, so count slots that were actually filled.
+    const completedJobs = results.filter(Boolean).length;
 
     return {
-      ok: results.length === plan.jobs.length && results.every((j) => j && j.ok),
+      ok: completedJobs === plan.jobs.length && results.every((j) => j.ok),
       wallMs: Date.now() - suiteStart,
       concurrency: workerCount,
       summary: {

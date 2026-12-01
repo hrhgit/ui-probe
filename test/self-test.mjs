@@ -921,19 +921,244 @@ test('startCommandServer close() kills background children after the shell wrapp
   const scriptPath = path.join(tmpDir, 'bg-server.mjs');
   fs.writeFileSync(
     scriptPath,
-    `import http from 'node:http';
-http.createServer((req, res) => res.end('ok')).listen(${freePort}, '127.0.0.1');`
+    `import fs from 'node:fs';
+import http from 'node:http';
+http.createServer((req, res) => res.end('ok')).listen(${freePort}, '127.0.0.1', () => fs.writeFileSync('ready', ''));`
   );
   try {
+    // The shell wrapper exits shortly after the background server is listening; the server lives on in the group.
     const srv = await startCommandServer(
-      { command: `node ${JSON.stringify(scriptPath)} & sleep 0.3`, url: `http://127.0.0.1:${freePort}/`, timeoutMs: 5000 },
+      {
+        command: `node ${JSON.stringify(scriptPath)} & while [ ! -f ready ]; do sleep 0.05; done; sleep 0.4`,
+        url: `http://127.0.0.1:${freePort}/`,
+        timeoutMs: 10000,
+      },
       tmpDir
     );
-    await new Promise((r) => setTimeout(r, 600)); // wrapper shell has exited; server lives on in the group
+    await new Promise((r) => setTimeout(r, 700));
     await srv.close();
     await assert.rejects(
       () => fetch(`http://127.0.0.1:${freePort}/`, { signal: AbortSignal.timeout(1000) }),
       'Background server should be gone after close()'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('report.ok counts actually completed jobs, not preallocated result slots', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-slots-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'page.html'), '<p>ok</p>');
+    const plan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['page.html'],
+      opts: { layers: [0], dwellMs: 100, screenshots: 'never' },
+    });
+    plan.concurrency = 0; // bypass loadRunPlan validation: no worker ever fills the slot
+    const report = await runSuite(plan);
+    assert.equal(report.ok, false, 'A run where no job completed must not pass');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('startCommandServer failure keeps the tail of the start command output', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-fail-out-'));
+  const scriptPath = path.join(tmpDir, 'fail.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    `process.stderr.write('x'.repeat(3000) + ' START-FAILED-MARKER\\n', () => process.exit(3));`
+  );
+  try {
+    await assert.rejects(
+      () => startCommandServer(
+        { command: `node ${JSON.stringify(scriptPath)}`, url: 'http://127.0.0.1:9/', timeoutMs: 5000 },
+        tmpDir
+      ),
+      /START-FAILED-MARKER/
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ready option names are normalized before merging and ready:false opts a target out', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-ready-cfg-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'page.html'), '<p>ok</p>');
+    fs.writeFileSync(
+      path.join(tmpDir, 'ui-probe.config.json'),
+      JSON.stringify({
+        ready: { selector: '#global', networkIdle: true },
+        targets: [
+          { name: 'alias', path: 'page.html', ready: { waitFor: '#target' } },
+          { name: 'optout', path: 'page.html', ready: false },
+          { name: 'inherit', path: 'page.html' },
+        ],
+      })
+    );
+    const plan = await loadRunPlan({ cwd: tmpDir, targets: [], opts: {} });
+    const readyFor = (name) => plan.jobs.find((j) => j.target === name).ready;
+    assert.equal(readyFor('alias').selector, '#target', 'target waitFor must override global selector');
+    assert.equal(readyFor('alias').networkIdle, true);
+    assert.equal(readyFor('optout'), null, 'ready:false must disable the global gate');
+    assert.equal(readyFor('inherit').selector, '#global');
+
+    const cliPlan = await loadRunPlan({ cwd: tmpDir, targets: [], opts: { waitFor: '#cli' } });
+    assert.equal(cliPlan.jobs.find((j) => j.target === 'optout').ready.selector, '#cli', 'CLI flags still apply');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ready gate: networkIdle lets timer-scheduled requests start; selector must still be present at the end', async () => {
+  const http = await import('node:http');
+  const timerPage = `<style>
+      .row { display: flex; gap: 8px; }
+      #late-btn { border: 1px solid #333; }
+      #late-btn:hover { border-width: 6px; }
+    </style>
+    <div id="root"></div>
+    <script>
+      // Request starts on a timer beyond the runner's initial 500ms virtual settle.
+      setTimeout(() => {
+        fetch('/data').then((r) => r.json()).then(() => {
+          document.getElementById('root').innerHTML =
+            '<div class="row"><button id="late-btn">late</button><span class="sib">neighbor</span></div>';
+        });
+      }, 800);
+    </script>`;
+  const flashPage = `<p id="flash">loading</p>
+    <script>
+      fetch('/slow').then((r) => r.json()).then(() => document.getElementById('flash').remove());
+    </script>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/data') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    } else if (req.url === '/slow') {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      }, 400);
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(req.url.startsWith('/flash') ? flashPage : timerPage);
+    }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-ready2-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'ui-probe.config.mjs'),
+      `export default {
+        viewports: ['400x300'],
+        layers: [1],
+        screenshots: 'never',
+        targets: [
+          { name: 'timer-idle', url: '${base}/timer', ready: { networkIdle: true, timeoutMs: 5000 } },
+          { name: 'flash', url: '${base}/flash', ready: { selector: '#flash', networkIdle: true, timeoutMs: 1500 } },
+        ],
+      };`
+    );
+    const report = await runSuite(await loadRunPlan({ cwd: tmpDir, targets: [], opts: {} }));
+    const rules = (name) => report.jobs.find((j) => j.target === name).findings.map((f) => f.rule);
+    assert.ok(rules('timer-idle').includes('sibling-layout-shift'), `Expected timer-started data to be probed, got ${rules('timer-idle')}`);
+    assert.ok(!rules('timer-idle').includes('ready-timeout'), `${rules('timer-idle')}`);
+    assert.ok(rules('flash').includes('ready-timeout'), `Expected ready-timeout when selector vanished, got ${rules('flash')}`);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('virtual-clock baseline refresh rebuilds neighbors, replaces stale overflow keys, and reports new rest overflow', async () => {
+  const http = await import('node:http');
+  const filler = Array.from({ length: 40 }, (_, i) => `<button class="b">btn ${i}</button>`).join('');
+  const page = `<style>
+      body { margin: 0; font: 14px sans-serif; }
+      button { margin: 4px; padding: 6px 10px; }
+      .b:hover { color: red; }
+      .row { display: flex; }
+      #grow { border: 1px solid #333; }
+      #grow:hover { border-left-width: 12px; border-right-width: 12px; }
+      .clip { width: 200px; height: 10px; overflow: hidden; }
+      #wide2 { width: 2000px; height: 6px; }
+      #wide2[data-fixed] { width: 100px; }
+      body:has(#grow:hover) #wide2 { width: 2000px; }
+    </style>
+    ${filler}
+    <div class="row" id="growrow"><button id="grow">grow</button></div>
+    <div class="clip" id="c2"><div id="wide2"></div></div>
+    <script>
+      new MutationObserver((recs, mo) => {
+        if (!document.getElementById('__ui_probe_no_transition')) return;
+        mo.disconnect();
+        fetch('/api').then((r) => r.json()).then(() => {
+          const sib = document.createElement('span');
+          sib.id = 'newsib';
+          sib.textContent = 'late neighbor';
+          document.getElementById('growrow').appendChild(sib);
+          document.getElementById('wide2').setAttribute('data-fixed', '');
+          const c1 = document.createElement('div');
+          c1.className = 'clip';
+          c1.id = 'c1';
+          c1.innerHTML = '<div style="width: 2000px; height: 6px;"></div>';
+          document.body.appendChild(c1);
+        });
+      }).observe(document.head, { childList: true });
+    </script>`;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[1]');
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(page);
+    }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const plan = await loadRunPlan({
+      cwd: pkgRoot,
+      targets: [`http://127.0.0.1:${server.address().port}/`],
+      opts: { viewports: ['400x600'], layers: [1], screenshots: 'never' },
+    });
+    const report = await runSuite(plan);
+    const findings = report.jobs[0].findings;
+    const has = (rule, sel) => findings.some((f) => f.rule === rule && f.selector === sel);
+    const dump = JSON.stringify(findings.map((f) => `${f.rule} ${f.selector}`));
+    assert.ok(has('layout-overflow', 'div#c1.clip'), `Expected late rest overflow on div#c1 to be reported, got ${dump}`);
+    assert.ok(has('sibling-layout-shift', 'button#grow'), `Expected late neighbor shift for button#grow, got ${dump}`);
+    assert.ok(has('hover-layout-overflow', 'div#c2.clip'), `Expected hover overflow on div#c2 after it was fixed at rest, got ${dump}`);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('L1 forces :focus-within on the root element (html:focus-within)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-html-fw-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'root-focus.html'),
+      `<style>
+        body { margin: 20px; font: 14px sans-serif; }
+        .row { display: flex; gap: 8px; }
+        html:focus-within .sib { margin-left: 30px; }
+      </style>
+      <div class="row"><button id="r1">root focus</button><span class="sib">neighbor</span></div>`
+    );
+    const report = await runSuite(await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['root-focus.html'],
+      opts: { viewports: ['400x240'], layers: [1], screenshots: 'never' },
+    }));
+    const findings = report.jobs[0].findings;
+    assert.ok(
+      findings.some((f) => f.rule === 'sibling-layout-shift' && f.selector === 'button#r1'),
+      `Expected html:focus-within shift on #r1, got ${JSON.stringify(findings)}`
     );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

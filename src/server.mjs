@@ -169,7 +169,16 @@ export async function startCommandServer(startCfg, cwd) {
     }
   };
 
-  const releasePipes = () => {
+  // Let already-written output drain into stdoutBuf/stderrBuf (pipes close on their own once every
+  // process in the group is gone), then force-close any pipe a straggler still holds.
+  const releasePipes = async () => {
+    const streams = [child.stdout, child.stderr].filter((st) => st && !st.destroyed && !st.readableEnded);
+    if (streams.length) {
+      await Promise.race([
+        Promise.all(streams.map((st) => new Promise((r) => st.once('close', r)))),
+        new Promise((r) => setTimeout(r, 300)),
+      ]);
+    }
     child.stdout?.destroy();
     child.stderr?.destroy();
   };
@@ -197,7 +206,7 @@ export async function startCommandServer(startCfg, cwd) {
       await new Promise((r) => setTimeout(r, 25));
     }
     if (groupAlive()) killGroup('SIGKILL');
-    releasePipes();
+    await releasePipes();
   };
 
   try {

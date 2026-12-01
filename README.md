@@ -49,8 +49,8 @@ ui-probe run http://127.0.0.1:3000 --layers 0,1,2 --json
 - `--ignore <csv>`: Additional CSS selectors to ignore
 - `--screenshots <fail|always|never>`: Failure screenshot capture mode (default: `fail`)
 - `--screenshot-dir <dir>`: Output directory for screenshots (default: `.ui-probe-shots`)
-- `--wait-for <selector>`: Opt-in readiness: wait until `selector` exists before probing
-- `--network-idle`: Opt-in readiness: wait until no `fetch`/XHR (including response body reads) is in flight
+- `--wait-for <selector>`: Opt-in readiness: wait until `selector` exists (and still exists once network idle is reached) before probing
+- `--network-idle`: Opt-in readiness: wait until no `fetch`/XHR (including response body reads) has been in flight for a quiet window (`ready.idleMs`, default `500`; under the virtual clock, timers keep advancing during the window so timer-scheduled requests can start)
 - `--ready-timeout <ms>`: Max readiness wait (default: `10000`); on timeout a `ready-timeout` warning is reported and probing continues
 - `--json`: Print structured JSON report on stdout
 - `--strict`: Exit `1` on warnings as well as errors
@@ -68,7 +68,8 @@ export default {
   clock: 'virtual',
   preload: './tools/ui-probe/shim.js', // receives window.__UI_PROBE_CONTEXT__
   // Optional readiness gate (global or per target; CLI flags override):
-  // ready: { selector: '#list li', networkIdle: true, timeoutMs: 10000 },
+  // ready: { selector: '#list li', networkIdle: true, idleMs: 500, timeoutMs: 10000 },
+  // (`waitFor` is an alias of `selector`; a target can set `ready: false` to opt out of a global gate)
   targets: [
     {
       name: 'panel',
