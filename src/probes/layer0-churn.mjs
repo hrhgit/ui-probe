@@ -21,40 +21,43 @@ export async function runLayer0(page, job) {
     }
 
     const animatedNodes = new WeakSet();
+    const pointerNodes = new WeakSet();
 
     function isAnimatedComputed(node) {
       const cs = getComputedStyle(node);
       return Boolean(cs.animationName && cs.animationName !== 'none' && cs.animationPlayState !== 'paused');
     }
 
-    function recordAnimatedSubtree(root) {
+    function recordTrackedSubtree(root) {
       if (!root || root.nodeType !== 1 || !root.isConnected || H.isIgnored(root, ignoreSelectors)) return;
       if (isAnimatedComputed(root)) animatedNodes.add(root);
+      if (H.isClickablePointer(root)) pointerNodes.add(root);
       for (const child of root.querySelectorAll('*')) {
         if (H.isIgnored(child, ignoreSelectors)) continue;
         if (isAnimatedComputed(child)) animatedNodes.add(child);
+        if (H.isClickablePointer(child)) pointerNodes.add(child);
       }
     }
 
-    function hasActiveAnimation(el) {
+    function hasTrackedInSet(el, weakSet, liveCheck) {
       if (el.isConnected) {
-        if (isAnimatedComputed(el)) {
-          animatedNodes.add(el);
+        if (liveCheck(el)) {
+          weakSet.add(el);
           return true;
         }
         for (const child of el.querySelectorAll('*')) {
           if (H.isIgnored(child, ignoreSelectors)) continue;
-          if (isAnimatedComputed(child)) {
-            animatedNodes.add(child);
+          if (liveCheck(child)) {
+            weakSet.add(child);
             return true;
           }
         }
         return false;
       }
-      if (animatedNodes.has(el)) return true;
+      if (weakSet.has(el)) return true;
       for (const child of el.querySelectorAll('*')) {
         if (H.isIgnored(child, ignoreSelectors)) continue;
-        if (animatedNodes.has(child)) return true;
+        if (weakSet.has(child)) return true;
       }
       return false;
     }
@@ -66,7 +69,8 @@ export async function runLayer0(page, job) {
       for (const child of el.querySelectorAll(interactiveSel)) {
         if (!H.isIgnored(child, ignoreSelectors)) return true;
       }
-      if (hasActiveAnimation(el)) return true;
+      if (hasTrackedInSet(el, animatedNodes, isAnimatedComputed)) return true;
+      if (hasTrackedInSet(el, pointerNodes, H.isClickablePointer)) return true;
       return false;
     }
 
@@ -127,8 +131,6 @@ export async function runLayer0(page, job) {
       const now = performance.now();
       prunePool(now);
 
-      const batchMatchedKeys = new Set();
-
       for (const rec of records) {
         if (rec.type !== 'childList') continue;
         const parent = rec.target;
@@ -149,7 +151,7 @@ export async function runLayer0(page, job) {
 
         for (const node of rec.addedNodes) {
           if (node.nodeType === 1 && node.isConnected) {
-            recordAnimatedSubtree(node);
+            recordTrackedSubtree(node);
           }
         }
 
@@ -165,25 +167,21 @@ export async function runLayer0(page, job) {
           }
           if (matchIdx >= 0) {
             const matched = pool.splice(matchIdx, 1)[0];
-            const dedupKey = `${H.describeSelector(parent)}::${sig.key}`;
-            if (!batchMatchedKeys.has(dedupKey)) {
-              batchMatchedKeys.add(dedupKey);
-              events.push({
-                container: H.describeSelector(parent),
-                childTagCls: sig.tagCls,
-                selector: sig.selector,
-                key: sig.key,
-                unchanged: matched.rawNorm === sig.rawNorm,
-                tickBucket: Math.floor(now / 250),
-              });
-            }
+            events.push({
+              container: H.describeSelector(parent),
+              childTagCls: sig.tagCls,
+              selector: sig.selector,
+              key: sig.key,
+              unchanged: matched.rawNorm === sig.rawNorm,
+              tickBucket: Math.floor(now / 250),
+            });
           }
         }
       }
     });
 
     if (document.body) {
-      recordAnimatedSubtree(document.body);
+      recordTrackedSubtree(document.body);
       observer.observe(document.body, { childList: true, subtree: true });
     }
 

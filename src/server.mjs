@@ -92,7 +92,9 @@ async function waitForHttpReady(url, timeoutMs, proc) {
       throw new Error(`Start command exited early with code ${proc.exitCode}`);
     }
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(Math.min(3000, Math.max(500, deadline - Date.now()))),
+      });
       if (res.status < 500) return;
     } catch {
       // keep polling

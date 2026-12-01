@@ -392,3 +392,212 @@ test('parseViewport, --viewports validation, and flag-only runCli without explic
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('clickable cursor:pointer divs are caught by L0, L1, and L2 without button/role', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-ptr-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'ptr-churn.html'),
+      `<div id="list"></div>
+       <script>
+         function draw() {
+           document.getElementById('list').innerHTML =
+             '<div class="card" style="cursor:pointer;padding:8px">Clickable Card</div>';
+         }
+         draw();
+         setInterval(draw, 500);
+       </script>`
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, 'ptr-jitter.html'),
+      `<style>
+         .card { cursor: pointer; padding: 10px 16px; border: 1px solid #ccc; display: inline-block; }
+         .card:hover { transform: translateY(-6px); }
+       </style>
+       <div class="card">Jitter Card</div>`
+    );
+
+    const planChurn = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['ptr-churn.html'],
+      opts: { viewports: ['320x200'], layers: [0, 2], dwellMs: 1200, screenshots: 'never' },
+    });
+    const rChurn = await runSuite(planChurn);
+    const rulesChurn = rChurn.jobs[0].findings.map((f) => f.rule);
+    assert.ok(rulesChurn.includes('dom-churn-recreate'), `L0 missed cursor:pointer churn: ${rulesChurn}`);
+    assert.ok(rulesChurn.includes('hover-dwell-unstable'), `L2 missed cursor:pointer dwell: ${rulesChurn}`);
+
+    const planJitter = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['ptr-jitter.html'],
+      opts: { viewports: ['320x200'], layers: [1, 2], dwellMs: 500, screenshots: 'never' },
+    });
+    const rJitter = await runSuite(planJitter);
+    const rulesJitter = rJitter.jobs[0].findings.map((f) => f.rule);
+    assert.ok(rulesJitter.includes('hover-pointer-escape'), `L1 missed cursor:pointer escape: ${rulesJitter}`);
+    assert.ok(rulesJitter.includes('hover-edge-oscillation'), `L2 missed cursor:pointer oscillation: ${rulesJitter}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('L1 catches sibling-layout-shift on large DOM (>250 elements) and ignores input overflow & opacity:0 popovers', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-large-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, 'large-dom.html'),
+      `<style>
+         .row { display: flex; gap: 8px; }
+         .grow:hover { border: 4px solid red; padding: 8px; }
+       </style>
+       <div id="filler"></div>
+       <div class="row"><button class="grow" type="button">Btn</button><span>Neighbor</span></div>
+       <script>
+         const f = document.getElementById('filler');
+         for (let i = 0; i < 260; i++) {
+           const d = document.createElement('div');
+           d.style.cssText = 'width:10px;height:2px;display:inline-block;';
+           f.appendChild(d);
+         }
+       </script>`
+    );
+    const largePlan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['large-dom.html'],
+      opts: { viewports: ['400x300'], layers: [1], screenshots: 'never' },
+    });
+    const largeReport = await runSuite(largePlan);
+    assert.ok(
+      largeReport.jobs[0].findings.some((f) => f.rule === 'sibling-layout-shift'),
+      `L1 missed sibling shift past 200 DOM elements: ${JSON.stringify(largeReport.jobs[0].findings)}`
+    );
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'form-popover.html'),
+      `<style>
+         html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+         .popover { position: fixed; top: 10px; left: 0; opacity: 0; pointer-events: none; }
+         .popover .inner { width: 900px; height: 20px; }
+       </style>
+       <input type="text" style="width:120px" value="This is a very long text string inside a narrow input control">
+       <div class="popover"><div class="inner">Hidden overflowing child</div></div>`
+    );
+    const formPlan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['form-popover.html'],
+      opts: { viewports: ['320x200'], layers: [1], screenshots: 'never' },
+    });
+    const formReport = await runSuite(formPlan);
+    assert.equal(
+      formReport.jobs[0].findings.length,
+      0,
+      `Expected 0 findings on form input + opacity:0 popover, got ${JSON.stringify(formReport.jobs[0].findings)}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('mixed config paths (/panel.html + ../b), CLI local file with start.url, and spaces/# in filename', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-mixed-'));
+  const http = await import('node:http');
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<button type="button">Remote</button>');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+
+  try {
+    const subA = path.join(tmpDir, 'a');
+    const subB = path.join(tmpDir, 'b');
+    fs.mkdirSync(subA, { recursive: true });
+    fs.mkdirSync(subB, { recursive: true });
+    fs.writeFileSync(path.join(subA, 'panel.html'), '<button type="button">A</button>');
+    fs.writeFileSync(path.join(subB, 'panel.html'), '<button type="button">B</button>');
+    fs.writeFileSync(path.join(subA, 'my page #1.html'), '<button type="button">Encoded</button>');
+
+    const mixedCfg = path.join(subA, 'mixed.config.json');
+    fs.writeFileSync(
+      mixedCfg,
+      JSON.stringify({
+        targets: [
+          { name: 'root-rel', path: '/panel.html' },
+          { name: 'parent-rel', path: '../b/panel.html' },
+        ],
+      })
+    );
+    const mixedPlan = await loadRunPlan({
+      cwd: subA,
+      opts: { config: mixedCfg, layers: [1], screenshots: 'never' },
+    });
+    const mixedReport = await runSuite(mixedPlan);
+    assert.equal(mixedReport.ok, true, `Mixed config paths failed: ${JSON.stringify(mixedReport.jobs)}`);
+
+    const startCfg = path.join(subA, 'start.config.json');
+    fs.writeFileSync(
+      startCfg,
+      JSON.stringify({
+        start: { command: 'node -e "setInterval(() => {}, 1000)"', url: `http://127.0.0.1:${port}/` },
+        targets: [{ name: 'remote', path: '/' }],
+      })
+    );
+    const localWithStartPlan = await loadRunPlan({
+      cwd: subA,
+      targets: ['my page #1.html'],
+      opts: { config: startCfg, layers: [1], screenshots: 'never' },
+    });
+    const localWithStartReport = await runSuite(localWithStartPlan);
+    assert.equal(localWithStartReport.ok, true, `Local file + # space + start.url failed: ${JSON.stringify(localWithStartReport.jobs)}`);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('L0 counts all 5 unkeyed items, dialogs do not hang, --ignore preserves :is(...) commas, and missing url/path fails', async () => {
+  assert.deepEqual(parseArgs(['run', '--ignore', ':is(.a, .b), .c']).opts.ignore, [':is(.a, .b)', '.c']);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-probe-misc-'));
+  try {
+    await assert.rejects(
+      () => loadRunPlan({ cwd: tmpDir, targets: [], opts: {} }) // tested cleanly below with bad config
+    );
+
+    const badCfg = path.join(tmpDir, 'bad.json');
+    fs.writeFileSync(badCfg, JSON.stringify({ targets: [{ name: 'broken' }] }));
+    await assert.rejects(
+      () => loadRunPlan({ cwd: tmpDir, opts: { config: badCfg } }),
+      /must specify either "url" or "path"/
+    );
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'five-unkeyed.html'),
+      `<ul id="list"></ul>
+       <script>
+         alert('hello');
+         function draw() {
+           document.getElementById('list').innerHTML = Array.from({ length: 5 }, (_, i) =>
+             '<li><button type="button">Row ' + i + '</button></li>'
+           ).join('');
+         }
+         draw();
+         setInterval(draw, 500);
+       </script>`
+    );
+    const plan = await loadRunPlan({
+      cwd: tmpDir,
+      targets: ['five-unkeyed.html'],
+      opts: { viewports: ['320x240'], layers: [0], dwellMs: 1200, screenshots: 'never' },
+    });
+    const report = await runSuite(plan);
+    const finding = report.jobs[0].findings.find((f) => f.rule === 'dom-churn-recreate');
+    assert.ok(finding, 'Expected dom-churn-recreate on 5-item unkeyed list');
+    assert.ok(
+      finding.evidence.recreatedCount >= 5,
+      `Expected recreatedCount >= 5 across items, got ${finding.evidence.recreatedCount}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -78,14 +78,17 @@ function sanitizeShotName(jobId) {
   return jobId.replace(/:/g, '--').replace(/\//g, '__').replace(/[^a-zA-Z0-9._-]+/g, '_') + '.png';
 }
 
-async function runSingleJob(browser, job, plan, baseUrl) {
+async function runSingleJob(browser, job, plan, bases) {
   const startedAt = Date.now();
   const findings = [];
   const pageErrors = [];
   const consoleErrors = [];
   let screenshotPath = null;
 
-  const targetUrl = job.url || new URL(job.path, baseUrl).href;
+  const baseForJob = job.localFile
+    ? bases.staticBaseUrl
+    : (bases.commandBaseUrl || bases.staticBaseUrl);
+  const targetUrl = job.url || new URL(job.path, baseForJob).href;
   const context = await browser.newContext({
     viewport: job.viewport,
     colorScheme: job.theme,
@@ -109,6 +112,9 @@ async function runSingleJob(browser, job, plan, baseUrl) {
     }
 
     const page = await context.newPage();
+    page.on('dialog', (dialog) => {
+      dialog.dismiss().catch(() => {});
+    });
     page.on('pageerror', (err) => pageErrors.push(err.message || String(err)));
     page.on('console', (msg) => {
       if (msg.type() === 'error') {
@@ -187,9 +193,13 @@ async function runSingleJob(browser, job, plan, baseUrl) {
       (plan.screenshots === 'fail' && hasFailure);
 
     if (shouldShot) {
-      fs.mkdirSync(plan.screenshotDir, { recursive: true });
-      screenshotPath = path.join(plan.screenshotDir, sanitizeShotName(job.id));
-      await page.screenshot({ path: screenshotPath });
+      try {
+        fs.mkdirSync(plan.screenshotDir, { recursive: true });
+        screenshotPath = path.join(plan.screenshotDir, sanitizeShotName(job.id));
+        await page.screenshot({ path: screenshotPath });
+      } catch {
+        screenshotPath = null;
+      }
     }
 
     const ok = !hasFailure;
@@ -232,7 +242,6 @@ async function runSingleJob(browser, job, plan, baseUrl) {
 
 export async function runSuite(plan) {
   const suiteStart = Date.now();
-  const needsStaticServer = plan.jobs.some((j) => Boolean(j.path));
 
   let staticServer = null;
   let commandServer = null;
@@ -242,7 +251,10 @@ export async function runSuite(plan) {
     if (plan.start) {
       commandServer = await startCommandServer(plan.start, plan.rootDir);
     }
-    if (needsStaticServer && !commandServer?.baseUrl) {
+    const needsStaticServer = plan.jobs.some(
+      (j) => j.localFile || (Boolean(j.path) && !commandServer?.baseUrl)
+    );
+    if (needsStaticServer) {
       staticServer = await startStaticServer(plan.rootDir);
     }
 
@@ -261,7 +273,10 @@ export async function runSuite(plan) {
       ],
     });
 
-    const baseUrl = commandServer?.baseUrl || staticServer?.baseUrl || '';
+    const bases = {
+      staticBaseUrl: staticServer?.baseUrl || '',
+      commandBaseUrl: commandServer?.baseUrl || '',
+    };
     const workerCount = Math.min(plan.concurrency, plan.jobs.length);
     const results = new Array(plan.jobs.length);
     let nextIdx = 0;
@@ -270,7 +285,7 @@ export async function runSuite(plan) {
       while (true) {
         const idx = nextIdx++;
         if (idx >= plan.jobs.length) break;
-        results[idx] = await runSingleJob(browser, plan.jobs[idx], plan, baseUrl);
+        results[idx] = await runSingleJob(browser, plan.jobs[idx], plan, bases);
       }
     };
 

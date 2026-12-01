@@ -62,7 +62,7 @@ cd ui-probe && npm install && npx playwright-core install chromium && npm link
 | `sibling-layout-shift` | 触发 `:hover`/`:active`/`:focus-visible` 时挤压相邻元素发生位移 | 悬停态不改 `border-width`、`padding`、`margin`、`font-weight` 或宽高；用透明边框占位或 `transform` |
 | `layout-overflow` / `hover-layout-overflow` | 初始或悬停态超出视口或被非滚动容器裁切 | 为 flex 子项补 `min-width: 0`，内容区加 `overflow: auto`，刻意装饰加 `data-allow-overflow` |
 | `hover-dwell-unstable` / `hover-edge-oscillation` / `slow-click-dropped` | 第 2 层真实鼠标复核失败（节点中途卸载、边缘事件震荡、`mousedown` 到 `mouseup` 间元素被替换） | 结合第 0/1 层报告消除 DOM 重建与命中区回缩 |
-| `page-error` / `console-error` | 运行时报错或未 mock 的原生接口异常 | 修复页面异常，或在 `preload` 脚本中补齐无副作用的桥接 mock |
+| `http-error` / `page-error` / `console-error` | 页面返回 4xx/5xx、运行时报错或未 mock 的原生接口异常 | 核对目标路径与路由，修复页面异常，或在 `preload` 脚本中补齐无副作用的桥接 mock |
 
 ## 4. 复验闭环
 

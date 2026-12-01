@@ -17,6 +17,49 @@ function getSelfVersion() {
   }
 }
 
+export function splitCssSelectorList(str) {
+  const result = [];
+  let depthParen = 0;
+  let depthBracket = 0;
+  let quote = null;
+  let escaped = false;
+  let start = 0;
+
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '(') {
+      depthParen++;
+    } else if (ch === ')' && depthParen > 0) {
+      depthParen--;
+    } else if (ch === '[') {
+      depthBracket++;
+    } else if (ch === ']' && depthBracket > 0) {
+      depthBracket--;
+    } else if (ch === ',' && depthParen === 0 && depthBracket === 0) {
+      const part = str.slice(start, i).trim();
+      if (part) result.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = str.slice(start).trim();
+  if (tail) result.push(tail);
+  return result;
+}
+
 const VALID_THEMES = new Set(['light', 'dark', 'no-preference']);
 
 function printHelp() {
@@ -138,7 +181,7 @@ export function parseArgs(argv) {
         opts.preload.push(nextVal());
         break;
       case 'ignore':
-        opts.ignore.push(...nextVal().split(',').map((s) => s.trim()).filter(Boolean));
+        opts.ignore.push(...splitCssSelectorList(nextVal()));
         break;
       case 'screenshots': {
         const s = nextVal();
@@ -213,11 +256,7 @@ export async function runCli(argv) {
     process.stdout.write(getSelfVersion() + '\n');
     return 0;
   }
-  const hasRunIntent = Boolean(
-    opts.config || opts.filter || opts.mouse || opts.layers ||
-    opts.viewports || opts.themes || opts.json || opts.strict || opts.dwellMs || opts.clock
-  );
-  if (opts.help || (positionals.length === 0 && !hasRunIntent)) {
+  if (argv.length === 0 || opts.help) {
     printHelp();
     return 0;
   }

@@ -98,6 +98,10 @@ function validateThemes(themes) {
 function commonAncestorDir(dirs) {
   if (!dirs.length) return process.cwd();
   const resolved = dirs.map((d) => path.resolve(d));
+  const roots = new Set(resolved.map((d) => path.parse(d).root));
+  if (roots.size > 1) {
+    throw new Error(`Local target files span different filesystem roots: ${[...roots].join(', ')}`);
+  }
   const splitParts = resolved.map((d) => d.split(path.sep));
   const rootPrefix = path.parse(resolved[0]).root;
   const minLen = Math.min(...splitParts.map((p) => p.length));
@@ -214,8 +218,8 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
     configuredTargets = expandPositionalTargets(targets, cwd);
   } else if (Array.isArray(rawConfig.targets) && rawConfig.targets.length > 0) {
     configuredTargets = rawConfig.targets.map((t) => {
-      if (!hasStartUrl && !t.url && !t.absPath && t.path && !t.path.startsWith('/')) {
-        return { ...t, absPath: path.resolve(rootDir, t.path) };
+      if (!hasStartUrl && !t.url && !t.absPath && t.path) {
+        return { ...t, absPath: path.resolve(rootDir, t.path.replace(/^\/+/, '')) };
       }
       return t;
     });
@@ -244,6 +248,9 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
   const jobs = [];
   for (const t of configuredTargets) {
     const rawName = t.name || (t.path ? deriveNameFromPath(t.path) : 'target');
+    if (!t.url && !t.path && !t.absPath) {
+      throw new Error(`Target "${rawName}" must specify either "url" or "path"`);
+    }
     const targetName = allocTargetName(rawName);
     const viewports = opts.viewports
       ? opts.viewports.map(parseViewport)
@@ -257,7 +264,7 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
     const targetIgnore = [...new Set([...globalIgnore, ...toArray(t.ignore)])];
 
     const resolvedRelPath = t.absPath
-      ? '/' + path.relative(effectiveRootDir, t.absPath).split(path.sep).join('/')
+      ? '/' + path.relative(effectiveRootDir, t.absPath).split(path.sep).map(encodeURIComponent).join('/')
       : (t.path ? (hasStartUrl ? t.path : (t.path.startsWith('/') ? t.path : '/' + t.path.replace(/^[./]+/, ''))) : null);
 
     const jobLayers = opts.layers
@@ -282,6 +289,7 @@ export async function loadRunPlan({ cwd, targets = [], opts = {} }) {
             stateData: st.data,
             url: t.url || null,
             path: resolvedRelPath,
+            localFile: Boolean(t.absPath),
             viewport,
             theme,
             preload: targetPreload,

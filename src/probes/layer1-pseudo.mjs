@@ -70,8 +70,8 @@ export async function runLayer1(page, cdp, job) {
   try {
     const candidateCount = await page.evaluate(({ ignore, maxElements }) => {
       const H = window.__uiProbeHelpers;
-      const baseSel = `${H.INTERACTIVE_SELECTOR}, li, [class*="card"], [class*="row"], [class*="item"]`;
-      const raw = [...document.querySelectorAll(baseSel)];
+      const raw = document.body ? [...document.body.querySelectorAll('*')] : [];
+      const pointerNodes = raw.filter((el) => !el.matches(H.INTERACTIVE_SELECTOR) && H.isClickablePointer(el));
       const groupCounts = new Map();
       const targets = [];
 
@@ -79,8 +79,12 @@ export async function runLayer1(page, cdp, job) {
         if (targets.length >= maxElements) break;
         if (!H.isVisibleElement(el, ignore)) continue;
 
-        const isDirectInteractive = el.matches(H.INTERACTIVE_SELECTOR);
-        if (!isDirectInteractive && !el.querySelector(H.INTERACTIVE_SELECTOR)) {
+        const isDirect = el.matches(H.INTERACTIVE_SELECTOR) || H.isClickablePointer(el);
+        const isContainerCandidate =
+          !isDirect &&
+          el.matches('li, [class*="card"], [class*="row"], [class*="item"]') &&
+          (el.querySelector(H.INTERACTIVE_SELECTOR) !== null || pointerNodes.some((p) => el.contains(p)));
+        if (!isDirect && !isContainerCandidate) {
           continue;
         }
 
@@ -132,13 +136,14 @@ export async function runLayer1(page, cdp, job) {
         const hitEl = pointerActive ? document.elementFromPoint(cx, cy) : null;
         const beforeHit = Boolean(hitEl && (target === hitEl || target.contains(hitEl) || hitEl.contains(target)));
 
-        // Sample up to 200 visible non-descendant, non-ancestor elements before forcing pseudo-state
+        // Sample up to 200 visible non-descendant, non-ancestor elements, prioritizing direct & nearby siblings first
         const others = [];
-        const all = document.body ? document.body.querySelectorAll('*') : [];
-        for (const el of all) {
-          if (others.length >= 200) break;
-          if (el === target || target.contains(el) || el.contains(target)) continue;
-          if (!H.isVisibleElement(el, ignore)) continue;
+        const otherSet = new Set();
+        const addOther = (el) => {
+          if (!el || others.length >= 200 || otherSet.has(el)) return;
+          if (el === target || target.contains(el) || el.contains(target)) return;
+          if (!H.isVisibleElement(el, ignore)) return;
+          otherSet.add(el);
           const ocs = getComputedStyle(el);
           const or = el.getBoundingClientRect();
           others.push({
@@ -150,6 +155,17 @@ export async function runLayer1(page, cdp, job) {
             height: or.height,
             position: ocs.position,
           });
+        };
+
+        for (const base of [target.parentElement, target.parentElement?.parentElement, target.parentElement?.parentElement?.parentElement]) {
+          if (!base || !base.children) continue;
+          for (const sib of base.children) addOther(sib);
+        }
+
+        const all = document.body ? document.body.querySelectorAll('*') : [];
+        for (const el of all) {
+          if (others.length >= 200) break;
+          addOther(el);
         }
         window.__uiProbeBeforeOthers = others;
 
@@ -164,6 +180,7 @@ export async function runLayer1(page, cdp, job) {
         }
         window.__uiProbeChain = chainNodes;
 
+        const disabled = Boolean(target.disabled || target.getAttribute('aria-disabled') === 'true');
         const focusable = target.matches('a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"])');
 
         return {
@@ -174,6 +191,7 @@ export async function runLayer1(page, cdp, job) {
           cy,
           beforeHit,
           chainLen: chainNodes.length,
+          disabled,
           focusable,
         };
       }, { index: i, ignore: job.ignore });
@@ -188,10 +206,12 @@ export async function runLayer1(page, cdp, job) {
       const validChainIds = alignedNodeIds.filter(Boolean);
       const statesToTest = [
         { label: ':hover', pseudo: ['hover'], nodeIds: validChainIds },
-        { label: ':hover:active', pseudo: ['hover', 'active'], nodeIds: validChainIds },
       ];
-      if (prep.focusable) {
-        statesToTest.push({ label: ':focus-visible', pseudo: ['focus-visible'], nodeIds: [targetNodeId] });
+      if (!prep.disabled) {
+        statesToTest.push({ label: ':hover:active', pseudo: ['hover', 'active'], nodeIds: validChainIds });
+        if (prep.focusable) {
+          statesToTest.push({ label: ':focus-visible', pseudo: ['focus-visible'], nodeIds: [targetNodeId] });
+        }
       }
 
       for (const st of statesToTest) {

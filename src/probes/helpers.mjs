@@ -68,6 +68,17 @@ export async function ensureBrowserHelpers(page) {
       return true;
     }
 
+    function isClickablePointer(el) {
+      if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return false;
+      const cs = getComputedStyle(el);
+      if (cs.cursor !== 'pointer') return false;
+      const p = el.parentElement;
+      if (p && p !== document.body && p !== document.documentElement && getComputedStyle(p).cursor === 'pointer') {
+        return false;
+      }
+      return true;
+    }
+
     function isVisibleElement(el, ignoreSelectors = []) {
       if (!el || el.nodeType !== 1 || !el.isConnected) return false;
       if (isIgnored(el, ignoreSelectors)) return false;
@@ -102,8 +113,7 @@ export async function ensureBrowserHelpers(page) {
         if (el.closest('[data-allow-overflow]') || isIgnored(el, ignoreSelectors) || inFlagged(el)) continue;
 
         const cs = getComputedStyle(el);
-        if (cs.display === 'none' || cs.display === 'contents' || cs.visibility === 'hidden') continue;
-        if (Number(cs.opacity) <= 0.01) continue;
+        if (!hasVisibleOpacity(el)) continue;
 
         const r = el.getBoundingClientRect();
         if (r.width === 0 && r.height === 0) continue;
@@ -119,25 +129,41 @@ export async function ensureBrowserHelpers(page) {
         }
 
         const over = [];
+        const overAxes = [];
         if (!insideScrollX && !insideEllipsis) {
-          if (r.right > vw + 1.5) over.push(`right by ${Math.round(r.right - vw)}px`);
-          if (r.left < -1.5) over.push(`left by ${Math.round(-r.left)}px`);
+          if (r.right > vw + 1.5) {
+            over.push(`right by ${Math.round(r.right - vw)}px`);
+            overAxes.push('right');
+          }
+          if (r.left < -1.5) {
+            over.push(`left by ${Math.round(-r.left)}px`);
+            overAxes.push('left');
+          }
         }
         if (!insideScrollY) {
-          if (r.bottom > vh + 1.5) over.push(`bottom by ${Math.round(r.bottom - vh)}px`);
-          if (r.top < -1.5) over.push(`top by ${Math.round(-r.top)}px`);
+          if (r.bottom > vh + 1.5) {
+            over.push(`bottom by ${Math.round(r.bottom - vh)}px`);
+            overAxes.push('bottom');
+          }
+          if (r.top < -1.5) {
+            over.push(`top by ${Math.round(-r.top)}px`);
+            overAxes.push('top');
+          }
         }
 
         if (over.length) {
           const selector = describeSelector(el);
           issues.push({
-            key: `viewport:${selector}:${over.join(',')}`,
+            key: `viewport:${selector}:${overAxes.join(',')}`,
             selector,
             message: `${selector} extends past viewport (${over.join(', ')})`,
           });
           flagged.push(el);
           continue;
         }
+
+        const SKIP_INTERNAL_CLIP_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'SVG', 'IMG', 'VIDEO', 'CANVAS', 'IFRAME']);
+        if (SKIP_INTERNAL_CLIP_TAGS.has(el.tagName)) continue;
 
         const scrollsX = /(auto|scroll)/.test(cs.overflowX);
         const scrollsY = /(auto|scroll)/.test(cs.overflowY);
@@ -185,6 +211,7 @@ export async function ensureBrowserHelpers(page) {
       describeSelector,
       isIgnored,
       isVisibleElement,
+      isClickablePointer,
       checkLayoutIssues,
     };
   }, INTERACTIVE_SELECTOR);

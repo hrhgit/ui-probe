@@ -35,7 +35,9 @@ async function resolveTargetState(page, desc, ignore, slotName) {
     }
 
     if (!el && Number.isInteger(d.fallbackIdx)) {
-      const candidate = document.querySelectorAll(H.INTERACTIVE_SELECTOR)[d.fallbackIdx];
+      const candidate = [...document.querySelectorAll('*')].filter(
+        (n) => n.matches(H.INTERACTIVE_SELECTOR) || H.isClickablePointer(n)
+      )[d.fallbackIdx];
       if (candidate && H.isVisibleElement(candidate, ign)) {
         el = candidate;
       }
@@ -69,6 +71,7 @@ async function resolveTargetState(page, desc, ignore, slotName) {
     return {
       skip: false,
       selector: H.describeSelector(el),
+      disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
       cx,
       cy,
       offX,
@@ -90,7 +93,8 @@ export async function runLayer2(page, job, priorFindings = []) {
 
   const descriptors = await page.evaluate(({ ignore, preferred }) => {
     const H = window.__uiProbeHelpers;
-    const all = [...document.querySelectorAll(H.INTERACTIVE_SELECTOR)];
+    const isInteractiveOrPointer = (el) => el.matches(H.INTERACTIVE_SELECTOR) || H.isClickablePointer(el);
+    const all = document.body ? [...document.body.querySelectorAll('*')].filter(isInteractiveOrPointer) : [];
     const chosen = [];
     const chosenSet = new Set();
 
@@ -115,7 +119,9 @@ export async function runLayer2(page, job, priorFindings = []) {
     for (const sel of preferred) {
       try {
         for (const el of document.querySelectorAll(sel)) {
-          const target = el.matches(H.INTERACTIVE_SELECTOR) ? el : el.querySelector(H.INTERACTIVE_SELECTOR);
+          const target = isInteractiveOrPointer(el)
+            ? el
+            : [...el.querySelectorAll('*')].find(isInteractiveOrPointer);
           if (target) tryAdd(target);
           if (chosen.length >= 12) break;
         }
@@ -149,6 +155,7 @@ export async function runLayer2(page, job, priorFindings = []) {
 
     for (const pt of edgeTarget.edgePoints) {
       await page.mouse.move(edgeTarget.offX, edgeTarget.offY);
+      await sleep(20);
       const boundOk = await page.evaluate(() => {
         const el = window.__uiProbeCurrentEl;
         if (!el || !el.isConnected) return false;
@@ -165,25 +172,28 @@ export async function runLayer2(page, job, priorFindings = []) {
       });
       if (!boundOk) break;
 
-      const tangentX = pt.edge === 'left' || pt.edge === 'right' ? pt.x : pt.x + 0.5;
-      const tangentY = pt.edge === 'top' || pt.edge === 'bottom' ? pt.y : pt.y + 0.5;
+      let edgeStats = { connected: false, enter: 0, leave: 0 };
+      try {
+        const tangentX = pt.edge === 'left' || pt.edge === 'right' ? pt.x : pt.x + 0.5;
+        const tangentY = pt.edge === 'top' || pt.edge === 'bottom' ? pt.y : pt.y + 0.5;
 
-      await page.mouse.move(pt.x, pt.y);
-      await advancePause(page, job, 120);
-      // Tangent subpixel nudge triggers Chromium hit-test re-evaluation at the same edge distance
-      await page.mouse.move(tangentX, tangentY);
-      await advancePause(page, job, 120);
-      await page.mouse.move(pt.x, pt.y);
-      await advancePause(page, job, 100);
-
-      const edgeStats = await page.evaluate(() => {
-        window.__uiProbeEdgeCleanup?.();
-        const el = window.__uiProbeCurrentEl;
-        return {
-          connected: Boolean(el && el.isConnected),
-          ...(window.__uiProbeEdgeLog || { enter: 0, leave: 0 }),
-        };
-      });
+        await page.mouse.move(pt.x, pt.y);
+        await advancePause(page, job, 120);
+        // Tangent subpixel nudge triggers Chromium hit-test re-evaluation at the same edge distance
+        await page.mouse.move(tangentX, tangentY);
+        await advancePause(page, job, 120);
+        await page.mouse.move(pt.x, pt.y);
+        await advancePause(page, job, 100);
+      } finally {
+        edgeStats = await page.evaluate(() => {
+          window.__uiProbeEdgeCleanup?.();
+          const el = window.__uiProbeCurrentEl;
+          return {
+            connected: Boolean(el && el.isConnected),
+            ...(window.__uiProbeEdgeLog || { enter: 0, leave: 0 }),
+          };
+        }).catch(() => ({ connected: false, enter: 0, leave: 0 }));
+      }
 
       if (edgeStats.connected && edgeStats.enter + edgeStats.leave >= 3) {
         pushFinding({
@@ -271,13 +281,16 @@ export async function runLayer2(page, job, priorFindings = []) {
     }
   }
 
-  // 3. Non-destructive slow-click check on a freshly resolved connected interactive element
+  // 3. Non-destructive slow-click check on a freshly resolved enabled connected element
   let slowClickTarget = null;
   for (const desc of descriptors) {
     const resolved = await resolveTargetState(page, desc, job.ignore, '__uiProbeSlowClickEl');
     if (!resolved.skip) {
-      slowClickTarget = resolved;
-      break;
+      if (!slowClickTarget) slowClickTarget = resolved;
+      if (!resolved.disabled) {
+        slowClickTarget = resolved;
+        break;
+      }
     }
   }
 
